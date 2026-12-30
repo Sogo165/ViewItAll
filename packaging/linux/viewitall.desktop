@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=ViewItAll
+GenericName=Media Player
+Comment=Video player, image viewer and lossless trimmer
+Exec=viewitall %f
+Icon=viewitall
+Terminal=false
+Categories=AudioVideo;Video;Player;Graphics;Viewer;
+MimeType=video/mp4;video/x-matroska;video/x-msvideo;video/quicktime;video/webm;video/x-flv;video/x-ms-wmv;video/mp2t;video/mpeg;video/3gpp;video/ogg;audio/mpeg;audio/flac;audio/x-wav;audio/ogg;audio/opus;audio/aac;audio/mp4;image/png;image/jpeg;image/bmp;image/webp;image/tiff;image/gif;
+StartupWMClass=viewitall

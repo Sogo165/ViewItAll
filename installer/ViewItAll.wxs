@@ -1,0 +1,328 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Product
+    Id="*"
+    Name="ViewItAll"
+    Language="1033"
+    Version="$(var.Version)"
+    Manufacturer="Sogo165"
+    UpgradeCode="2CBB880C-9533-408A-92B8-5C273CCC93DE">
+
+    <Package
+      InstallerVersion="500"
+      Compressed="yes"
+      InstallScope="perMachine"
+      Platform="x64"
+      Description="ViewItAll - Multi-Format Video Player &amp; Lossless Trimmer"
+      Comments="Open-source Rust + Native Win32 + libmpv D3D11 video player" />
+
+    <MajorUpgrade
+      AllowSameVersionUpgrades="yes"
+      DowngradeErrorMessage="A newer version of ViewItAll is already installed on this PC." />
+
+    <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
+
+    <Icon Id="ViewItAllIcon.ico" SourceFile="assets\viewitall.ico" />
+    <Property Id="ARPPRODUCTICON" Value="ViewItAllIcon.ico" />
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/Sogo165/ViewItAll" />
+    <Property Id="ARPHELPLINK" Value="https://github.com/Sogo165/ViewItAll/issues" />
+    <WixVariable Id="WixUILicenseRtf" Value="assets\license.rtf" />
+
+    <UIRef Id="WixUI_Minimal" />
+
+    <Directory Id="TARGETDIR" Name="SourceDir">
+      <Directory Id="ProgramFiles64Folder">
+        <Directory Id="INSTALLFOLDER" Name="ViewItAll" />
+      </Directory>
+      <Directory Id="ProgramMenuFolder">
+        <Directory Id="ViewItAllProgramMenuDir" Name="ViewItAll" />
+      </Directory>
+      <Directory Id="DesktopFolder" Name="Desktop" />
+    </Directory>
+
+    <DirectoryRef Id="INSTALLFOLDER">
+      <Component Id="ViewItAllExeComponent" Guid="0F05E6D7-219E-40F7-B428-2954B7B4A5DF">
+        <File
+          Id="ViewItAllExeFile"
+          Name="viewitall.exe"
+          Source="$(var.BinDir)\viewitall.exe"
+          KeyPath="yes" />
+
+        <!-- Windows App Paths -->
+        <RegistryKey Root="HKLM" Key="SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\viewitall.exe">
+          <RegistryValue Type="string" Value="[INSTALLFOLDER]viewitall.exe" />
+          <RegistryValue Name="Path" Type="string" Value="[INSTALLFOLDER]" />
+        </RegistryKey>
+
+        <!-- Official ProgID for Windows Default Apps & Open With -->
+        <RegistryKey Root="HKLM" Key="SOFTWARE\Classes\ViewItAll.Media">
+          <RegistryValue Type="string" Value="ViewItAll Media File" />
+          <RegistryValue Name="FriendlyTypeName" Type="string" Value="ViewItAll Media File" />
+        </RegistryKey>
+        <RegistryKey Root="HKLM" Key="SOFTWARE\Classes\ViewItAll.Media\DefaultIcon">
+          <RegistryValue Type="string" Value="[INSTALLFOLDER]viewitall.exe,0" />
+        </RegistryKey>
+        <RegistryKey Root="HKLM" Key="SOFTWARE\Classes\ViewItAll.Media\shell\open">
+          <RegistryValue Type="string" Value="Open with ViewItAll" />
+        </RegistryKey>
+        <RegistryKey Root="HKLM" Key="SOFTWARE\Classes\ViewItAll.Media\shell\open\command">
+          <RegistryValue Type="string" Value="&quot;[INSTALLFOLDER]viewitall.exe&quot; &quot;%1&quot;" />
+        </RegistryKey>
+
+        <!-- Register ViewItAll in Windows Settings -> Apps -> Default apps -->
+        <RegistryKey Root="HKLM" Key="SOFTWARE\Sogo165\ViewItAll\Capabilities">
+          <RegistryValue Name="ApplicationName" Type="string" Value="ViewItAll" />
+          <RegistryValue Name="ApplicationDescription" Type="string" Value="Video Player, Image Viewer &amp; Lossless Trimmer" />
+          <RegistryValue Name="ApplicationIcon" Type="string" Value="[INSTALLFOLDER]viewitall.exe,0" />
+        </RegistryKey>
+        <RegistryKey Root="HKLM" Key="SOFTWARE\Sogo165\ViewItAll\Capabilities\FileAssociations">
+          <RegistryValue Name=".mp4" Type="string" Value="ViewItAll.Media" />
+          <RegistryValue Name=".mkv" Type="string" Value="ViewItAll.Media" />
+          <RegistryValue Name=".avi" Type="string" Value="ViewItAll.Media" />
+          <RegistryValue Name=".mov" Type="string" Value="ViewItAll.Media" />
+          <RegistryValue Name=".webm" Type="string" Value="ViewItAll.Media" />
+          <RegistryValue Name=".flv" Type="string" Value="ViewItAll.Media" />
+          <RegistryValue Name=".wmv" Type="string" Value="ViewItAll.Media" />
+          <RegistryValue Name=".m4v" Type="string" Value="ViewItAll.Media" />
+          <RegistryValue Name=".ts" Type="string" Value="ViewItAll.Media" />
+          <RegistryValue Name=".m2ts" Type="string" Value="ViewItAll.Media" />
+          <RegistryValue Name=".mts" Type="string" Value="ViewItAll.Media" />
+          <RegistryValue Name=".mpg" Type="string" Value="ViewItAll.Media" />
+          <RegistryValue Name=".mpeg" Type="string" Value="ViewItAll.Media" />
+          <RegistryValue Name=".3gp" Type="string" Value="ViewItAll.Media" />
+          <RegistryValue Name=".ogv" Type="string" Value="ViewItAll.Media" />
+          <RegistryValue Name=".vob" Type="string" Value="ViewItAll.Media" />
+          <RegistryValue Name=".asf" Type="string" Value="ViewItAll.Media" />
+          <RegistryValue Name=".rmvb" Type="string" Value="ViewItAll.Media" />
+          <RegistryValue Name=".divx" Type="string" Value="ViewItAll.Media" />
+          <RegistryValue Name=".f4v" Type="string" Value="ViewItAll.Media" />
+          <RegistryValue Name=".mp3" Type="string" Value="ViewItAll.Media" />
+          <RegistryValue Name=".flac" Type="string" Value="ViewItAll.Media" />
+          <RegistryValue Name=".wav" Type="string" Value="ViewItAll.Media" />
+          <RegistryValue Name=".ogg" Type="string" Value="ViewItAll.Media" />
+          <RegistryValue Name=".opus" Type="string" Value="ViewItAll.Media" />
+          <RegistryValue Name=".aac" Type="string" Value="ViewItAll.Media" />
+          <RegistryValue Name=".m4a" Type="string" Value="ViewItAll.Media" />
+          <RegistryValue Name=".wma" Type="string" Value="ViewItAll.Media" />
+          <RegistryValue Name=".alac" Type="string" Value="ViewItAll.Media" />
+          <RegistryValue Name=".aiff" Type="string" Value="ViewItAll.Media" />
+          <RegistryValue Name=".png" Type="string" Value="ViewItAll.Media" />
+          <RegistryValue Name=".jpg" Type="string" Value="ViewItAll.Media" />
+          <RegistryValue Name=".jpeg" Type="string" Value="ViewItAll.Media" />
+          <RegistryValue Name=".jfif" Type="string" Value="ViewItAll.Media" />
+          <RegistryValue Name=".bmp" Type="string" Value="ViewItAll.Media" />
+          <RegistryValue Name=".webp" Type="string" Value="ViewItAll.Media" />
+          <RegistryValue Name=".tif" Type="string" Value="ViewItAll.Media" />
+          <RegistryValue Name=".tiff" Type="string" Value="ViewItAll.Media" />
+          <RegistryValue Name=".ico" Type="string" Value="ViewItAll.Media" />
+          <RegistryValue Name=".gif" Type="string" Value="ViewItAll.Media" />
+        </RegistryKey>
+        <RegistryKey Root="HKLM" Key="SOFTWARE\RegisteredApplications">
+          <RegistryValue Name="ViewItAll" Type="string" Value="SOFTWARE\Sogo165\ViewItAll\Capabilities" />
+        </RegistryKey>
+
+        <!-- Register OpenWithProgids so ViewItAll appears immediately in Explorer Open With -->
+        <RegistryKey Root="HKLM" Key="SOFTWARE\Classes\.mp4\OpenWithProgids"><RegistryValue Name="ViewItAll.Media" Type="string" Value="" /></RegistryKey>
+        <RegistryKey Root="HKLM" Key="SOFTWARE\Classes\.mkv\OpenWithProgids"><RegistryValue Name="ViewItAll.Media" Type="string" Value="" /></RegistryKey>
+        <RegistryKey Root="HKLM" Key="SOFTWARE\Classes\.avi\OpenWithProgids"><RegistryValue Name="ViewItAll.Media" Type="string" Value="" /></RegistryKey>
+        <RegistryKey Root="HKLM" Key="SOFTWARE\Classes\.mov\OpenWithProgids"><RegistryValue Name="ViewItAll.Media" Type="string" Value="" /></RegistryKey>
+        <RegistryKey Root="HKLM" Key="SOFTWARE\Classes\.webm\OpenWithProgids"><RegistryValue Name="ViewItAll.Media" Type="string" Value="" /></RegistryKey>
+        <RegistryKey Root="HKLM" Key="SOFTWARE\Classes\.flv\OpenWithProgids"><RegistryValue Name="ViewItAll.Media" Type="string" Value="" /></RegistryKey>
+        <RegistryKey Root="HKLM" Key="SOFTWARE\Classes\.wmv\OpenWithProgids"><RegistryValue Name="ViewItAll.Media" Type="string" Value="" /></RegistryKey>
+        <RegistryKey Root="HKLM" Key="SOFTWARE\Classes\.m4v\OpenWithProgids"><RegistryValue Name="ViewItAll.Media" Type="string" Value="" /></RegistryKey>
+        <RegistryKey Root="HKLM" Key="SOFTWARE\Classes\.ts\OpenWithProgids"><RegistryValue Name="ViewItAll.Media" Type="string" Value="" /></RegistryKey>
+        <RegistryKey Root="HKLM" Key="SOFTWARE\Classes\.m2ts\OpenWithProgids"><RegistryValue Name="ViewItAll.Media" Type="string" Value="" /></RegistryKey>
+        <RegistryKey Root="HKLM" Key="SOFTWARE\Classes\.mpg\OpenWithProgids"><RegistryValue Name="ViewItAll.Media" Type="string" Value="" /></RegistryKey>
+        <RegistryKey Root="HKLM" Key="SOFTWARE\Classes\.mpeg\OpenWithProgids"><RegistryValue Name="ViewItAll.Media" Type="string" Value="" /></RegistryKey>
+        <RegistryKey Root="HKLM" Key="SOFTWARE\Classes\.3gp\OpenWithProgids"><RegistryValue Name="ViewItAll.Media" Type="string" Value="" /></RegistryKey>
+        <RegistryKey Root="HKLM" Key="SOFTWARE\Classes\.ogv\OpenWithProgids"><RegistryValue Name="ViewItAll.Media" Type="string" Value="" /></RegistryKey>
+        <RegistryKey Root="HKLM" Key="SOFTWARE\Classes\.mp3\OpenWithProgids"><RegistryValue Name="ViewItAll.Media" Type="string" Value="" /></RegistryKey>
+        <RegistryKey Root="HKLM" Key="SOFTWARE\Classes\.flac\OpenWithProgids"><RegistryValue Name="ViewItAll.Media" Type="string" Value="" /></RegistryKey>
+        <RegistryKey Root="HKLM" Key="SOFTWARE\Classes\.wav\OpenWithProgids"><RegistryValue Name="ViewItAll.Media" Type="string" Value="" /></RegistryKey>
+        <RegistryKey Root="HKLM" Key="SOFTWARE\Classes\.opus\OpenWithProgids"><RegistryValue Name="ViewItAll.Media" Type="string" Value="" /></RegistryKey>
+        <RegistryKey Root="HKLM" Key="SOFTWARE\Classes\.m4a\OpenWithProgids"><RegistryValue Name="ViewItAll.Media" Type="string" Value="" /></RegistryKey>
+        <RegistryKey Root="HKLM" Key="SOFTWARE\Classes\.png\OpenWithProgids"><RegistryValue Name="ViewItAll.Media" Type="string" Value="" /></RegistryKey>
+        <RegistryKey Root="HKLM" Key="SOFTWARE\Classes\.jpg\OpenWithProgids"><RegistryValue Name="ViewItAll.Media" Type="string" Value="" /></RegistryKey>
+        <RegistryKey Root="HKLM" Key="SOFTWARE\Classes\.jpeg\OpenWithProgids"><RegistryValue Name="ViewItAll.Media" Type="string" Value="" /></RegistryKey>
+        <RegistryKey Root="HKLM" Key="SOFTWARE\Classes\.jfif\OpenWithProgids"><RegistryValue Name="ViewItAll.Media" Type="string" Value="" /></RegistryKey>
+        <RegistryKey Root="HKLM" Key="SOFTWARE\Classes\.bmp\OpenWithProgids"><RegistryValue Name="ViewItAll.Media" Type="string" Value="" /></RegistryKey>
+        <RegistryKey Root="HKLM" Key="SOFTWARE\Classes\.webp\OpenWithProgids"><RegistryValue Name="ViewItAll.Media" Type="string" Value="" /></RegistryKey>
+        <RegistryKey Root="HKLM" Key="SOFTWARE\Classes\.tif\OpenWithProgids"><RegistryValue Name="ViewItAll.Media" Type="string" Value="" /></RegistryKey>
+        <RegistryKey Root="HKLM" Key="SOFTWARE\Classes\.tiff\OpenWithProgids"><RegistryValue Name="ViewItAll.Media" Type="string" Value="" /></RegistryKey>
+        <RegistryKey Root="HKLM" Key="SOFTWARE\Classes\.ico\OpenWithProgids"><RegistryValue Name="ViewItAll.Media" Type="string" Value="" /></RegistryKey>
+        <RegistryKey Root="HKLM" Key="SOFTWARE\Classes\.gif\OpenWithProgids"><RegistryValue Name="ViewItAll.Media" Type="string" Value="" /></RegistryKey>
+
+        <!-- Applications entry for legacy Open With dialog -->
+        <RegistryKey Root="HKLM" Key="SOFTWARE\Classes\Applications\viewitall.exe">
+          <RegistryValue Name="FriendlyAppName" Type="string" Value="ViewItAll" />
+        </RegistryKey>
+        <RegistryKey Root="HKLM" Key="SOFTWARE\Classes\Applications\viewitall.exe\DefaultIcon">
+          <RegistryValue Type="string" Value="[INSTALLFOLDER]viewitall.exe,0" />
+        </RegistryKey>
+        <RegistryKey Root="HKLM" Key="SOFTWARE\Classes\Applications\viewitall.exe\shell\open\command">
+          <RegistryValue Type="string" Value="&quot;[INSTALLFOLDER]viewitall.exe&quot; &quot;%1&quot;" />
+        </RegistryKey>
+        <RegistryKey Root="HKLM" Key="SOFTWARE\Classes\Applications\viewitall.exe\SupportedTypes">
+          <RegistryValue Name=".mp4" Type="string" Value="" />
+          <RegistryValue Name=".mkv" Type="string" Value="" />
+          <RegistryValue Name=".avi" Type="string" Value="" />
+          <RegistryValue Name=".mov" Type="string" Value="" />
+          <RegistryValue Name=".webm" Type="string" Value="" />
+          <RegistryValue Name=".flv" Type="string" Value="" />
+          <RegistryValue Name=".wmv" Type="string" Value="" />
+          <RegistryValue Name=".m4v" Type="string" Value="" />
+          <RegistryValue Name=".ts" Type="string" Value="" />
+          <RegistryValue Name=".m2ts" Type="string" Value="" />
+          <RegistryValue Name=".mp3" Type="string" Value="" />
+          <RegistryValue Name=".flac" Type="string" Value="" />
+          <RegistryValue Name=".png" Type="string" Value="" />
+          <RegistryValue Name=".jpg" Type="string" Value="" />
+          <RegistryValue Name=".jpeg" Type="string" Value="" />
+          <RegistryValue Name=".jfif" Type="string" Value="" />
+          <RegistryValue Name=".bmp" Type="string" Value="" />
+          <RegistryValue Name=".webp" Type="string" Value="" />
+          <RegistryValue Name=".tif" Type="string" Value="" />
+          <RegistryValue Name=".tiff" Type="string" Value="" />
+          <RegistryValue Name=".ico" Type="string" Value="" />
+          <RegistryValue Name=".gif" Type="string" Value="" />
+        </RegistryKey>
+      </Component>
+
+      <Component Id="LibMpvDllComponent" Guid="C59DC67D-5F95-44BD-B465-80CFAEBCCD12">
+        <File
+          Id="LibMpvDllFile"
+          Name="libmpv-2.dll"
+          Source="$(var.MpvDll)"
+          KeyPath="yes" />
+      </Component>
+
+      <!-- Native Windows Explorer IThumbnailProvider for MOV, MKV, WebM, FLV, AVI, TS, etc. -->
+      <Component Id="ThumbProviderComponent" Guid="C77A00FE-2F18-4067-A575-DE057093A65D">
+        <File
+          Id="ViewItAllThumbDllFile"
+          Name="viewitall_thumb.dll"
+          Source="$(var.BinDir)\viewitall_thumb.dll"
+          KeyPath="yes" />
+
+        <RegistryKey Root="HKLM" Key="SOFTWARE\Classes\CLSID\{69148D85-333A-416B-9D32-274028C3630A}">
+          <RegistryValue Type="string" Value="ViewItAll Video Thumbnail Provider" />
+        </RegistryKey>
+        <RegistryKey Root="HKLM" Key="SOFTWARE\Classes\CLSID\{69148D85-333A-416B-9D32-274028C3630A}\InprocServer32">
+          <RegistryValue Type="string" Value="[INSTALLFOLDER]viewitall_thumb.dll" />
+          <RegistryValue Name="ThreadingModel" Type="string" Value="Both" />
+        </RegistryKey>
+        <RegistryKey Root="HKLM" Key="SOFTWARE\Microsoft\Windows\CurrentVersion\Shell Extensions\Approved">
+          <RegistryValue Name="{69148D85-333A-416B-9D32-274028C3630A}" Type="string" Value="ViewItAll Video Thumbnail Provider" />
+        </RegistryKey>
+
+        <!-- Machine-wide ShellEx for video formats without a built-in Windows thumbnail handler -->
+        <RegistryKey Root="HKLM" Key="SOFTWARE\Classes\.webm\ShellEx\{e357fccd-a995-4576-b01f-234630154e96}"><RegistryValue Type="string" Value="{69148D85-333A-416B-9D32-274028C3630A}" /></RegistryKey>
+        <RegistryKey Root="HKLM" Key="SOFTWARE\Classes\.flv\ShellEx\{e357fccd-a995-4576-b01f-234630154e96}"><RegistryValue Type="string" Value="{69148D85-333A-416B-9D32-274028C3630A}" /></RegistryKey>
+        <RegistryKey Root="HKLM" Key="SOFTWARE\Classes\.m2ts\ShellEx\{e357fccd-a995-4576-b01f-234630154e96}"><RegistryValue Type="string" Value="{69148D85-333A-416B-9D32-274028C3630A}" /></RegistryKey>
+        <RegistryKey Root="HKLM" Key="SOFTWARE\Classes\.mts\ShellEx\{e357fccd-a995-4576-b01f-234630154e96}"><RegistryValue Type="string" Value="{69148D85-333A-416B-9D32-274028C3630A}" /></RegistryKey>
+        <RegistryKey Root="HKLM" Key="SOFTWARE\Classes\.ogv\ShellEx\{e357fccd-a995-4576-b01f-234630154e96}"><RegistryValue Type="string" Value="{69148D85-333A-416B-9D32-274028C3630A}" /></RegistryKey>
+        <RegistryKey Root="HKLM" Key="SOFTWARE\Classes\.vob\ShellEx\{e357fccd-a995-4576-b01f-234630154e96}"><RegistryValue Type="string" Value="{69148D85-333A-416B-9D32-274028C3630A}" /></RegistryKey>
+        <RegistryKey Root="HKLM" Key="SOFTWARE\Classes\.asf\ShellEx\{e357fccd-a995-4576-b01f-234630154e96}"><RegistryValue Type="string" Value="{69148D85-333A-416B-9D32-274028C3630A}" /></RegistryKey>
+        <RegistryKey Root="HKLM" Key="SOFTWARE\Classes\.rmvb\ShellEx\{e357fccd-a995-4576-b01f-234630154e96}"><RegistryValue Type="string" Value="{69148D85-333A-416B-9D32-274028C3630A}" /></RegistryKey>
+        <RegistryKey Root="HKLM" Key="SOFTWARE\Classes\.divx\ShellEx\{e357fccd-a995-4576-b01f-234630154e96}"><RegistryValue Type="string" Value="{69148D85-333A-416B-9D32-274028C3630A}" /></RegistryKey>
+        <RegistryKey Root="HKLM" Key="SOFTWARE\Classes\.f4v\ShellEx\{e357fccd-a995-4576-b01f-234630154e96}"><RegistryValue Type="string" Value="{69148D85-333A-416B-9D32-274028C3630A}" /></RegistryKey>
+      </Component>
+
+      <!-- Per-user ShellEx overlay for all video extensions (leaves Microsoft HKLM defaults intact on uninstall) -->
+      <Component Id="ThumbUserAssocComponent" Guid="B58B6D2C-B380-4B18-8F17-355B977325A9">
+        <RegistryValue
+          Root="HKCU"
+          Key="Software\Sogo165\ViewItAll"
+          Name="VideoThumbnailsRegistered"
+          Type="integer"
+          Value="1"
+          KeyPath="yes" />
+        <RegistryKey Root="HKCU" Key="Software\Classes\.mp4\ShellEx\{e357fccd-a995-4576-b01f-234630154e96}"><RegistryValue Type="string" Value="{69148D85-333A-416B-9D32-274028C3630A}" /></RegistryKey>
+        <RegistryKey Root="HKCU" Key="Software\Classes\.mkv\ShellEx\{e357fccd-a995-4576-b01f-234630154e96}"><RegistryValue Type="string" Value="{69148D85-333A-416B-9D32-274028C3630A}" /></RegistryKey>
+        <RegistryKey Root="HKCU" Key="Software\Classes\.mov\ShellEx\{e357fccd-a995-4576-b01f-234630154e96}"><RegistryValue Type="string" Value="{69148D85-333A-416B-9D32-274028C3630A}" /></RegistryKey>
+        <RegistryKey Root="HKCU" Key="Software\Classes\.avi\ShellEx\{e357fccd-a995-4576-b01f-234630154e96}"><RegistryValue Type="string" Value="{69148D85-333A-416B-9D32-274028C3630A}" /></RegistryKey>
+        <RegistryKey Root="HKCU" Key="Software\Classes\.webm\ShellEx\{e357fccd-a995-4576-b01f-234630154e96}"><RegistryValue Type="string" Value="{69148D85-333A-416B-9D32-274028C3630A}" /></RegistryKey>
+        <RegistryKey Root="HKCU" Key="Software\Classes\.flv\ShellEx\{e357fccd-a995-4576-b01f-234630154e96}"><RegistryValue Type="string" Value="{69148D85-333A-416B-9D32-274028C3630A}" /></RegistryKey>
+        <RegistryKey Root="HKCU" Key="Software\Classes\.wmv\ShellEx\{e357fccd-a995-4576-b01f-234630154e96}"><RegistryValue Type="string" Value="{69148D85-333A-416B-9D32-274028C3630A}" /></RegistryKey>
+        <RegistryKey Root="HKCU" Key="Software\Classes\.m4v\ShellEx\{e357fccd-a995-4576-b01f-234630154e96}"><RegistryValue Type="string" Value="{69148D85-333A-416B-9D32-274028C3630A}" /></RegistryKey>
+        <RegistryKey Root="HKCU" Key="Software\Classes\.ts\ShellEx\{e357fccd-a995-4576-b01f-234630154e96}"><RegistryValue Type="string" Value="{69148D85-333A-416B-9D32-274028C3630A}" /></RegistryKey>
+        <RegistryKey Root="HKCU" Key="Software\Classes\.m2ts\ShellEx\{e357fccd-a995-4576-b01f-234630154e96}"><RegistryValue Type="string" Value="{69148D85-333A-416B-9D32-274028C3630A}" /></RegistryKey>
+        <RegistryKey Root="HKCU" Key="Software\Classes\.mts\ShellEx\{e357fccd-a995-4576-b01f-234630154e96}"><RegistryValue Type="string" Value="{69148D85-333A-416B-9D32-274028C3630A}" /></RegistryKey>
+        <RegistryKey Root="HKCU" Key="Software\Classes\.mpg\ShellEx\{e357fccd-a995-4576-b01f-234630154e96}"><RegistryValue Type="string" Value="{69148D85-333A-416B-9D32-274028C3630A}" /></RegistryKey>
+        <RegistryKey Root="HKCU" Key="Software\Classes\.mpeg\ShellEx\{e357fccd-a995-4576-b01f-234630154e96}"><RegistryValue Type="string" Value="{69148D85-333A-416B-9D32-274028C3630A}" /></RegistryKey>
+        <RegistryKey Root="HKCU" Key="Software\Classes\.3gp\ShellEx\{e357fccd-a995-4576-b01f-234630154e96}"><RegistryValue Type="string" Value="{69148D85-333A-416B-9D32-274028C3630A}" /></RegistryKey>
+        <RegistryKey Root="HKCU" Key="Software\Classes\.ogv\ShellEx\{e357fccd-a995-4576-b01f-234630154e96}"><RegistryValue Type="string" Value="{69148D85-333A-416B-9D32-274028C3630A}" /></RegistryKey>
+        <RegistryKey Root="HKCU" Key="Software\Classes\.vob\ShellEx\{e357fccd-a995-4576-b01f-234630154e96}"><RegistryValue Type="string" Value="{69148D85-333A-416B-9D32-274028C3630A}" /></RegistryKey>
+        <RegistryKey Root="HKCU" Key="Software\Classes\.asf\ShellEx\{e357fccd-a995-4576-b01f-234630154e96}"><RegistryValue Type="string" Value="{69148D85-333A-416B-9D32-274028C3630A}" /></RegistryKey>
+        <RegistryKey Root="HKCU" Key="Software\Classes\.rmvb\ShellEx\{e357fccd-a995-4576-b01f-234630154e96}"><RegistryValue Type="string" Value="{69148D85-333A-416B-9D32-274028C3630A}" /></RegistryKey>
+        <RegistryKey Root="HKCU" Key="Software\Classes\.divx\ShellEx\{e357fccd-a995-4576-b01f-234630154e96}"><RegistryValue Type="string" Value="{69148D85-333A-416B-9D32-274028C3630A}" /></RegistryKey>
+        <RegistryKey Root="HKCU" Key="Software\Classes\.f4v\ShellEx\{e357fccd-a995-4576-b01f-234630154e96}"><RegistryValue Type="string" Value="{69148D85-333A-416B-9D32-274028C3630A}" /></RegistryKey>
+      </Component>
+
+      <Component Id="DocsComponent" Guid="14E96D16-AD4F-478B-AB80-0641C1CC4EFE">
+        <File Id="LicenseFile" Name="LICENSE" Source="LICENSE" KeyPath="yes" />
+        <File Id="ReadmeFile" Name="README.md" Source="README.md" />
+      </Component>
+    </DirectoryRef>
+
+    <DirectoryRef Id="ViewItAllProgramMenuDir">
+      <Component Id="StartMenuShortcutComponent" Guid="A3CEDE14-6833-404D-B767-2DE8BFD2EF27">
+        <Shortcut
+          Id="StartMenuShortcut"
+          Name="ViewItAll"
+          Description="ViewItAll - Multi-Format Video Player &amp; Lossless Trimmer"
+          Target="[INSTALLFOLDER]viewitall.exe"
+          WorkingDirectory="INSTALLFOLDER"
+          Icon="ViewItAllIcon.ico" />
+        <RemoveFolder Id="RemoveViewItAllProgramMenuDir" On="uninstall" />
+        <RegistryValue
+          Root="HKCU"
+          Key="Software\Sogo165\ViewItAll"
+          Name="StartMenuInstalled"
+          Type="integer"
+          Value="1"
+          KeyPath="yes" />
+      </Component>
+    </DirectoryRef>
+
+    <DirectoryRef Id="DesktopFolder">
+      <Component Id="DesktopShortcutComponent" Guid="83DEE2FF-C836-4F35-AFFC-633BF1B90865">
+        <Shortcut
+          Id="DesktopShortcut"
+          Name="ViewItAll"
+          Description="ViewItAll - Multi-Format Video Player &amp; Lossless Trimmer"
+          Target="[INSTALLFOLDER]viewitall.exe"
+          WorkingDirectory="INSTALLFOLDER"
+          Icon="ViewItAllIcon.ico" />
+        <RegistryValue
+          Root="HKCU"
+          Key="Software\Sogo165\ViewItAll"
+          Name="DesktopShortcutInstalled"
+          Type="integer"
+          Value="1"
+          KeyPath="yes" />
+      </Component>
+    </DirectoryRef>
+
+    <Feature Id="MainFeature" Title="ViewItAll Video Player" Level="1">
+      <ComponentRef Id="ViewItAllExeComponent" />
+      <ComponentRef Id="LibMpvDllComponent" />
+      <ComponentRef Id="ThumbProviderComponent" />
+      <ComponentRef Id="ThumbUserAssocComponent" />
+      <ComponentRef Id="DocsComponent" />
+      <ComponentRef Id="StartMenuShortcutComponent" />
+      <ComponentRef Id="DesktopShortcutComponent" />
+    </Feature>
+
+    <CustomAction
+      Id="RefreshShellIcons"
+      FileKey="ViewItAllExeFile"
+      ExeCommand="--refresh-shell"
+      Execute="immediate"
+      Return="asyncNoWait" />
+
+    <InstallExecuteSequence>
+      <Custom Action="RefreshShellIcons" After="InstallFinalize">NOT REMOVE="ALL"</Custom>
+    </InstallExecuteSequence>
+  </Product>
+</Wix>
