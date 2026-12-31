@@ -164,8 +164,7 @@ The macOS/Linux front-end also runs on Windows: `cargo run --features egui-ui`.
 ---
 
 ## License and third parties
-ViewItAll's source code is released under the **MIT** license (see [LICENSE](LICENSE)).  
-Portions of the code are derived from an MIT-licensed open-source project, copyright (c) 2026 Adys (Kibo4aa), and the original notice is kept in the [LICENSE](LICENSE) file.
+ViewItAll's source code is released under the **MIT** license (see [LICENSE](LICENSE)).
 
 The macOS package bundles `libmpv` (built from mpv's official source) along with FFmpeg libraries from Homebrew (GPL). The `.deb` package uses your distribution's libraries.  
 The Windows MSI bundles `libmpv-2.dll` from [mpv](https://mpv.io) / [shinchiro/mpv-winbuild-cmake](https://github.com/shinchiro/mpv-winbuild-cmake) (LGPL/GPL) and optionally calls `ffmpeg`/`ffprobe` from [FFmpeg](https://ffmpeg.org) installed on your system.

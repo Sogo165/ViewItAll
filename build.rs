@@ -12,10 +12,7 @@ fn main() {
             "ViewItAll - Photo Viewer, Video Player & Lossless Trimmer",
         );
         res.set("CompanyName", "Sogo165");
-        res.set(
-            "LegalCopyright",
-            "Copyright (c) 2026 Sogo165; portions (c) 2026 Adys (Kibo4aa)",
-        );
+        res.set("LegalCopyright", "Copyright (c) 2026 Sogo165");
         if let Err(e) = res.compile() {
             println!("cargo:warning=winresource compile skipped: {}", e);
         }
