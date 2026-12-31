@@ -838,7 +838,7 @@ impl App {
             HitId::Image(ImgBtn::FlipH) => "Flip horizontally (H)",
             HitId::Image(ImgBtn::FlipV) => "Flip vertically (V)",
             HitId::Image(ImgBtn::Gray) => "Black & white",
-            HitId::Image(ImgBtn::Half) => "Zoom to 50%",
+            HitId::Image(ImgBtn::Half) => "Halve image resolution (undoable)",
             HitId::Image(ImgBtn::Undo) => "Undo (Ctrl+Z)",
             HitId::Image(ImgBtn::Fit) => "Fit to window (0)",
             HitId::Image(ImgBtn::Actual) => "Actual size (1)",
@@ -988,7 +988,12 @@ impl App {
     }
 
     fn sync_window_title(&mut self) {
-        let title = if let Some(v) = self.image.as_ref() {
+        let title = if self.library_view {
+            match &self.library_tab {
+                LibTab::Favorites => "Library \u{2014} ViewItAll".to_string(),
+                LibTab::Album(name) => format!("{} \u{2014} ViewItAll", name),
+            }
+        } else if let Some(v) = self.image.as_ref() {
             let name = v.doc.path.file_name().unwrap_or_default().to_string_lossy();
             let mark = if v.doc.is_dirty() { "* " } else { "" };
             format!("{}{} — ViewItAll", mark, name)
@@ -1365,6 +1370,7 @@ impl App {
         if tab_missing {
             self.library_tab = LibTab::Favorites;
         }
+        self.sync_window_title();
         self.library_items = self.library_current_items();
         if let Some(sel) = self.library_selected {
             if sel >= self.library_items.len() {
@@ -2986,10 +2992,12 @@ impl App {
             rgb(76, 82, 98),
             1,
         );
+        // Speaker glyph so the popup reads as volume, not zoom.
+        draw_vec_icon(hdc, self.s(30), self.s(21), VecIcon::Speaker, CS6_TEXT);
         let txt = format!("{}%", self.osd_pct);
         draw_text(
             hdc,
-            IRect::new(0, self.s(5), w, self.s(32)),
+            IRect::new(self.s(42), self.s(5), w - self.s(42) - self.s(10), self.s(32)),
             &txt,
             self.fonts.ui_title,
             CS6_TEXT_BRIGHT,
@@ -3010,6 +3018,12 @@ impl App {
                 AE_BLUE,
             );
         }
+        // 100% tick at the middle of the 0-200% bar.
+        fill_rect(
+            hdc,
+            IRect::new(bx + bw / 2 - 1, by - self.s(3), self.s(2), bh + self.s(6)),
+            rgb(224, 228, 236),
+        );
     }
 
     fn position_volume_osd(&mut self) {
@@ -5909,6 +5923,12 @@ impl App {
                     if st.muted { CS6_TEXT_DIM } else { AE_BLUE },
                 );
             }
+            // 100% reference mark (track spans 0-200%).
+            fill_rect(
+                hdc,
+                IRect::new(track.x + track.w / 2 - 1, track.cy() - self.s(4), self.s(2), self.s(8)),
+                rgb(150, 154, 164),
+            );
             let knob_x = track.x + fw;
             fill_circle(
                 hdc,
@@ -5989,16 +6009,17 @@ impl App {
         if let Some(r) = l.rect_of(HitId::TrimToggle) {
             let hov = self.hover_id == HitId::TrimToggle;
             if self.show_trim {
-                // Filled gold pill with dark text: clearly "on".
-                draw_cs6_accent_button(
+                // Outlined gold chip: clearly "on" without competing with
+                // the filled gold primary action (Save trim...).
+                draw_cs6_button(
                     hdc,
                     r,
                     "Trim ON",
                     self.fonts.ui_bold,
-                    AE_GOLD,
-                    rgb(18, 14, 8),
+                    true,
                     hov && loaded,
                     loaded,
+                    AE_GOLD,
                 );
             } else {
                 draw_cs6_button(

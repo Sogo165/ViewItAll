@@ -29,6 +29,9 @@ enum ImgDrag {
     Pan { last: (i32, i32) },
     /// Drawing a new selection from the anchor point (image pixels)
     Select { anchor: (f64, f64) },
+    /// Mouse is down outside the crop; only becomes a new selection once
+    /// the pointer moves past a small threshold (so a plain click keeps it).
+    NewSelect { anchor: (f64, f64), start: (i32, i32) },
     Move { grab: (f64, f64) },
 }
 
@@ -373,6 +376,10 @@ impl App {
             return false;
         };
         let cropping = v.crop_mode;
+        // Don't navigate away (and silently drop the selection) while cropping.
+        if cropping && !ctrl && matches!(vk, VK_LEFT | VK_RIGHT | VK_PRIOR | VK_NEXT | VK_SPACE) {
+            return true;
+        }
         let btn = if ctrl {
             match vk {
                 0x53 => ImgBtn::Save, // Ctrl+S
@@ -404,6 +411,7 @@ impl App {
 
     pub(super) fn image_mouse_down(&mut self, x: i32, y: i32) {
         let canvas = self.layout.video_rect;
+        let near_px = self.s(10);
         let Some(v) = self.image.as_mut() else {
             return;
         };
@@ -412,7 +420,7 @@ impl App {
             ImgDrag::Pan { last: (x, y) }
         } else if let (Some(c), Some(sr)) = (v.crop, v.crop_screen_rect(canvas)) {
             // Corner = resize, inside = move, outside = new selection
-            let near = |px: i32, py: i32| (x - px).abs() <= 10 && (y - py).abs() <= 10;
+            let near = |px: i32, py: i32| (x - px).abs() <= near_px && (y - py).abs() <= near_px;
             let (l, t) = (c.x as f64, c.y as f64);
             let (r, b) = (l + c.w as f64, t + c.h as f64);
             if near(sr.x, sr.y) {
@@ -426,8 +434,9 @@ impl App {
             } else if sr.contains(x, y) {
                 ImgDrag::Move { grab: (p.0 - l, p.1 - t) }
             } else {
-                v.crop = None;
-                ImgDrag::Select { anchor: p }
+                // Don't destroy the current selection on a plain click;
+                // wait until the pointer actually moves.
+                ImgDrag::NewSelect { anchor: p, start: (x, y) }
             }
         } else {
             ImgDrag::Select { anchor: p }
@@ -440,6 +449,7 @@ impl App {
     /// true while dragging on the image canvas.
     pub(super) fn image_mouse_move(&mut self, x: i32, y: i32) -> bool {
         let canvas = self.layout.video_rect;
+        let thresh = 4.max((self.dpi as i32 * 4 + 48) / 96);
         let Some(v) = self.image.as_mut() else {
             return false;
         };
@@ -456,6 +466,14 @@ impl App {
                     v.center.1 = (v.center.1 - (y - last.1) as f64 / s).clamp(0.0, h as f64);
                 }
                 v.drag = ImgDrag::Pan { last: (x, y) };
+            }
+            ImgDrag::NewSelect { anchor, start } => {
+                if (x - start.0).abs() > thresh || (y - start.1).abs() > thresh {
+                    let cur = v.to_image(canvas, x, y);
+                    let ratio = ratio_value(v.ratio, v.doc.size());
+                    v.crop = selection_rect(anchor, cur, v.doc.size(), ratio);
+                    v.drag = ImgDrag::Select { anchor };
+                }
             }
             ImgDrag::Select { anchor } => {
                 let cur = v.to_image(canvas, x, y);
@@ -554,11 +572,13 @@ impl App {
         };
         use ImgBtn::*;
         let groups: &[&[(ImgBtn, i32)]] = if v.crop_mode {
-            &[&[(Ratio, 112), (Apply, 76), (Cancel, 66)]]
+            &[&[(Ratio, 112), (Apply, 76), (Cancel, 72)]]
         } else {
             &[
-                &[(Crop, 48), (RotateL, 44), (RotateR, 44), (FlipH, 52), (FlipV, 52), (Gray, 42), (Half, 44)],
-                &[(Undo, 48), (Fit, 36), (Actual, 48), (Save, 62)],
+                &[(Crop, 48), (RotateL, 44), (RotateR, 44), (FlipH, 52), (FlipV, 52), (Gray, 42), (Half, 82)],
+                &[(Undo, 48)],
+                &[(Fit, 36), (Actual, 48)],
+                &[(Save, 62)],
             ]
         };
         let gap = self.s(3);
@@ -594,6 +614,49 @@ impl App {
             (bar.h - self.s(4)).max(0),
         );
         draw_win11_panel(hdc, panel, self.s(16));
+        if v.crop_mode {
+            let hint = "Drag to select \u{00b7} Enter applies \u{00b7} Esc cancels";
+            let mut first_x = i32::MAX;
+            let mut last_r = i32::MIN;
+            for (r, id) in &self.layout.hits {
+                if matches!(id, &HitId::Image(_)) {
+                    first_x = first_x.min(r.x);
+                    last_r = last_r.max(r.right());
+                }
+            }
+            if first_x < i32::MAX {
+                let tw = measure_text_width(hdc, hint, self.fonts.ui_small);
+                let left = self
+                    .layout
+                    .rect_of(HitId::FilmToggle)
+                    .map(|r| r.right())
+                    .unwrap_or(panel.x)
+                    .max(panel.x)
+                    + self.s(14);
+                let right = self
+                    .layout
+                    .rect_of(HitId::FsCorner)
+                    .map(|r| r.x)
+                    .unwrap_or(panel.right())
+                    .min(panel.right())
+                    - self.s(14);
+                let (hx, avail) = if first_x - self.s(16) - left >= tw {
+                    (left, first_x - self.s(16) - left)
+                } else {
+                    (right - tw, right - last_r)
+                };
+                if avail >= tw {
+                    draw_text(
+                        hdc,
+                        IRect::new(hx, panel.y, tw + self.s(4), panel.h),
+                        hint,
+                        self.fonts.ui_small,
+                        CS6_TEXT_DIM,
+                        DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+                    );
+                }
+            }
+        }
         let mut prev_right: Option<i32> = None;
         for &(r, id) in &self.layout.hits {
             let HitId::Image(btn) = id else {
@@ -618,7 +681,7 @@ impl App {
                 ImgBtn::FlipH => "Flip H".to_string(),
                 ImgBtn::FlipV => "Flip V".to_string(),
                 ImgBtn::Gray => "B/W".to_string(),
-                ImgBtn::Half => "50%".to_string(),
+                ImgBtn::Half => "Half size".to_string(),
                 ImgBtn::Undo => "Undo".to_string(),
                 ImgBtn::Fit => "Fit".to_string(),
                 ImgBtn::Actual => "100%".to_string(),
@@ -718,8 +781,16 @@ impl App {
                 dim(hdc, IRect::new(cx1, cy0, canvas.right() - cx1, cy1 - cy0));
                 // Rule-of-thirds guides
                 for i in 1..3 {
-                    vline(hdc, r.x + r.w * i / 3, r.y, r.bottom(), rgb(88, 92, 100));
-                    hline(hdc, r.x, r.right(), r.y + r.h * i / 3, rgb(88, 92, 100));
+                    // Thirds with a 1 px dark halo so they stay visible on
+                    // both bright and dark photos.
+                    let gx = r.x + r.w * i / 3;
+                    let gy = r.y + r.h * i / 3;
+                    vline(hdc, gx - 1, r.y + 1, r.bottom() - 1, rgb(0, 0, 0));
+                    vline(hdc, gx + 1, r.y + 1, r.bottom() - 1, rgb(0, 0, 0));
+                    hline(hdc, r.x + 1, r.right() - 1, gy - 1, rgb(0, 0, 0));
+                    hline(hdc, r.x + 1, r.right() - 1, gy + 1, rgb(0, 0, 0));
+                    vline(hdc, gx, r.y + 1, r.bottom() - 1, rgb(214, 218, 226));
+                    hline(hdc, r.x + 1, r.right() - 1, gy, rgb(214, 218, 226));
                 }
                 // Double outline (dark halo + bright line) stays visible on
                 // both dark and bright photos.

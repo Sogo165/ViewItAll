@@ -25,7 +25,7 @@ pub const CS6_LINE_SUBTLE: u32 = rgb(46, 48, 52);
 pub const CS6_TEXT: u32 = rgb(224, 226, 229);
 pub const CS6_TEXT_BRIGHT: u32 = rgb(248, 249, 250);
 pub const CS6_TEXT_DIM: u32 = rgb(156, 160, 166);
-pub const CS6_TEXT_DISABLED: u32 = rgb(92, 95, 100);
+pub const CS6_TEXT_DISABLED: u32 = rgb(128, 132, 140);
 
 pub const AE_BLUE: u32 = rgb(138, 180, 248);
 pub const AE_GOLD: u32 = rgb(240, 180, 80);

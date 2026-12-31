@@ -155,8 +155,8 @@ The macOS/Linux front-end also runs on Windows: `cargo run --features egui-ui`.
 1. Bump `version` in `Cargo.toml` (and `thumb-provider/Cargo.toml`).
 2. Commit and push a new tag:
    ```powershell
-   git commit -am "Release v0.4.2"
-   git tag v0.4.2
+   git commit -am "Release v0.4.3"
+   git tag v0.4.3
    git push origin main --tags
    ```
 3. GitHub Actions (`.github/workflows/release.yml`) builds the `.msi`, `.dmg` and `.deb` and publishes them to GitHub Releases. To try a build without releasing, run the workflow manually (*Run workflow*) and download the files from *Artifacts*.
