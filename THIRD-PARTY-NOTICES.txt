@@ -1,0 +1,28 @@
+ViewItAll - Third-Party Notices
+===============================
+
+ViewItAll itself is released under the MIT License (see LICENSE).
+The Windows packages include the following third-party components:
+
+1. libmpv / mpv
+   - Component: libmpv-2.dll
+   - Project: https://mpv.io
+   - Source builds: https://github.com/shinchiro/mpv-winbuild-cmake
+   - License: LGPL-2.1-or-later / GPLv2-or-later (depending on build configuration);
+     see the mpv manual and https://mpv.io/ for details.
+   - Bundled without modification.
+
+2. FFmpeg
+   - Components: ffmpeg.exe, ffprobe.exe
+   - Project: https://ffmpeg.org
+   - Source: https://github.com/FFmpeg/FFmpeg
+   - Build: gyan.dev "essentials" Windows static build (https://www.gyan.dev/ffmpeg/builds/)
+   - License: GNU General Public License version 3 (GPLv3); the full license
+     text is included in COPYING.GPLv3.txt.
+   - Executed as separate processes for format probing and lossless trimming.
+   - Corresponding source code is available from the FFmpeg project and the
+     gyan.dev build page above.
+
+3. Rust crates
+   - ViewItAll is built with open-source Rust crates listed in Cargo.lock;
+     their license texts are available from their respective crates.io pages.

@@ -22,6 +22,17 @@ if (-not (Test-Path $mpvDll)) {
     & (Join-Path $PSScriptRoot "fetch-libmpv.ps1")
 }
 
+# 1b. Ensure bundled FFmpeg (ffmpeg.exe + ffprobe.exe for lossless trimming) exists
+$ffDir = Join-Path $repoRoot "libs\ffmpeg"
+$ffmpegExe = Join-Path $ffDir "ffmpeg.exe"
+$ffprobeExe = Join-Path $ffDir "ffprobe.exe"
+if (-not (Test-Path $ffmpegExe) -or -not (Test-Path $ffprobeExe)) {
+    & (Join-Path $PSScriptRoot "fetch-ffmpeg.ps1")
+}
+if (-not (Test-Path $ffmpegExe) -or -not (Test-Path $ffprobeExe)) {
+    throw "ffmpeg.exe / ffprobe.exe not found in $ffDir"
+}
+
 # 2. Build release binary & Windows Explorer thumbnail provider DLL
 if (-not $SkipCargoBuild) {
     if (Test-Path "$env:USERPROFILE\.cargo\bin") {
@@ -46,6 +57,8 @@ if (-not (Test-Path $thumbDllPath)) {
     throw "viewitall_thumb.dll not found at $thumbDllPath"
 }
 Copy-Item $mpvDll (Join-Path $binDir "libmpv-2.dll") -Force
+Copy-Item $ffmpegExe (Join-Path $binDir "ffmpeg.exe") -Force
+Copy-Item $ffprobeExe (Join-Path $binDir "ffprobe.exe") -Force
 
 # 3. Locate or download WiX Toolset v3.14.1 portable binaries
 $candle = $null

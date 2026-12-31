@@ -26,10 +26,10 @@ An **open-source** photo viewer and video player for Windows (native Win32 + Dir
 ## Install on Windows
 1. Open the **[Releases](https://github.com/Sogo165/ViewItAll/releases/latest)** page.
 2. Download **`ViewItAll-<version>-x64.msi`** and double-click it.
-3. The installer adds `viewitall.exe`, `libmpv-2.dll`, and the built-in Windows Explorer video thumbnail provider (`viewitall_thumb.dll`), creates Start menu and desktop shortcuts, and registers **ViewItAll** under **Windows Settings → Apps → Default apps** and in the *Open with* menu.
+3. The installer adds `viewitall.exe`, `libmpv-2.dll`, `ffmpeg.exe`/`ffprobe.exe` (for lossless trimming), and the built-in Windows Explorer video thumbnail provider (`viewitall_thumb.dll`), creates Start menu and desktop shortcuts, and registers **ViewItAll** under **Windows Settings → Apps → Default apps** and in the *Open with* menu.
 4. To make ViewItAll your default player, choose **`Video` → `Set as Default Player...`** in the app (it opens ViewItAll's page in Windows Default Apps). You can also toggle Windows Explorer thumbnails anytime under **`Video` → `Explorer Video Thumbnails`**.
 
-**Portable version:** download `ViewItAll-<version>-portable.zip`, extract it anywhere and run `viewitall.exe`.
+**Portable version:** download `ViewItAll-<version>-portable.zip`, extract it anywhere and run `viewitall.exe` (it includes `libmpv-2.dll`, `viewitall_thumb.dll`, `ffmpeg.exe` and `ffprobe.exe`).
 
 ## Install on macOS (Apple Silicon)
 1. Download **`ViewItAll-<version>-macos-arm64.dmg`** from [Releases](https://github.com/Sogo165/ViewItAll/releases/latest), open it and drag **ViewItAll** to **Applications**. `libmpv` is included.
@@ -45,7 +45,7 @@ sudo apt install ./viewitall_<version>_amd64.deb
 ```
 `libmpv` is installed automatically from your distribution; FFmpeg (for trimming) is recommended.
 
-> **About lossless trimming:** ViewItAll finds an `ffmpeg.exe` and `ffprobe.exe` already on your PC (`PATH`, WinGet, Shutter Encoder and others), or you can put `ffmpeg.exe` into ViewItAll's install folder.
+> **About lossless trimming:** The Windows installer and portable ZIP include `ffmpeg.exe` and `ffprobe.exe`, so trimming works out of the box. If you prefer your own build, put `ffmpeg.exe` and `ffprobe.exe` next to `viewitall.exe` (or have them on `PATH`). On macOS and Linux install FFmpeg (`brew install ffmpeg` / `sudo apt install ffmpeg`).
 
 ---
 
@@ -124,8 +124,9 @@ On macOS, use `Cmd` instead of `Ctrl`.
 Requirements: **stable Rust (`x86_64-pc-windows-msvc`)** and Visual Studio C++ Build Tools.
 
 ```powershell
-# 1. Download the official libmpv-2.dll into libs/mpv/
+# 1. Download libmpv-2.dll and FFmpeg into libs/
 powershell -ExecutionPolicy Bypass -File .\scripts\fetch-libmpv.ps1
+powershell -ExecutionPolicy Bypass -File .\scripts\fetch-ffmpeg.ps1
 
 # 2. Run the app (release mode)
 cargo run --release
@@ -154,8 +155,8 @@ The macOS/Linux front-end also runs on Windows: `cargo run --features egui-ui`.
 1. Bump `version` in `Cargo.toml` (and `thumb-provider/Cargo.toml`).
 2. Commit and push a new tag:
    ```powershell
-   git commit -am "Release v0.4.0"
-   git tag v0.4.0
+   git commit -am "Release v0.4.1"
+   git tag v0.4.1
    git push origin main --tags
    ```
 3. GitHub Actions (`.github/workflows/release.yml`) builds the `.msi`, `.dmg` and `.deb` and publishes them to GitHub Releases. To try a build without releasing, run the workflow manually (*Run workflow*) and download the files from *Artifacts*.
@@ -167,4 +168,4 @@ The macOS/Linux front-end also runs on Windows: `cargo run --features egui-ui`.
 ViewItAll's source code is released under the **MIT** license (see [LICENSE](LICENSE)).
 
 The macOS package bundles `libmpv` (built from mpv's official source) along with FFmpeg libraries from Homebrew (GPL). The `.deb` package uses your distribution's libraries.  
-The Windows MSI bundles `libmpv-2.dll` from [mpv](https://mpv.io) / [shinchiro/mpv-winbuild-cmake](https://github.com/shinchiro/mpv-winbuild-cmake) (LGPL/GPL) and optionally calls `ffmpeg`/`ffprobe` from [FFmpeg](https://ffmpeg.org) installed on your system.
+The Windows MSI and portable ZIP bundle `libmpv-2.dll` from [mpv](https://mpv.io) / [shinchiro/mpv-winbuild-cmake](https://github.com/shinchiro/mpv-winbuild-cmake) (LGPL/GPL) and `ffmpeg.exe`/`ffprobe.exe` from [FFmpeg](https://ffmpeg.org) (GPLv3). See [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt) for details.

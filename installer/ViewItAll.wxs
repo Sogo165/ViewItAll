@@ -259,9 +259,16 @@
         <RegistryKey Root="HKCU" Key="Software\Classes\.f4v\ShellEx\{e357fccd-a995-4576-b01f-234630154e96}"><RegistryValue Type="string" Value="{69148D85-333A-416B-9D32-274028C3630A}" /></RegistryKey>
       </Component>
 
+      <Component Id="FfmpegComponent" Guid="AC23CCFE-7106-4532-91F4-8FA306E1C0AB">
+        <File Id="FfmpegExeFile" Name="ffmpeg.exe" Source="$(var.BinDir)\ffmpeg.exe" KeyPath="yes" />
+        <File Id="FfprobeExeFile" Name="ffprobe.exe" Source="$(var.BinDir)\ffprobe.exe" />
+      </Component>
+
       <Component Id="DocsComponent" Guid="14E96D16-AD4F-478B-AB80-0641C1CC4EFE">
         <File Id="LicenseFile" Name="LICENSE" Source="LICENSE" KeyPath="yes" />
         <File Id="ReadmeFile" Name="README.md" Source="README.md" />
+        <File Id="ThirdPartyNoticesFile" Name="THIRD-PARTY-NOTICES.txt" Source="THIRD-PARTY-NOTICES.txt" />
+        <File Id="FfmpegLicenseFile" Name="COPYING.GPLv3.txt" Source="assets\COPYING.GPLv3.txt" />
       </Component>
     </DirectoryRef>
 
@@ -307,6 +314,7 @@
     <Feature Id="MainFeature" Title="ViewItAll Video Player" Level="1">
       <ComponentRef Id="ViewItAllExeComponent" />
       <ComponentRef Id="LibMpvDllComponent" />
+      <ComponentRef Id="FfmpegComponent" />
       <ComponentRef Id="ThumbProviderComponent" />
       <ComponentRef Id="ThumbUserAssocComponent" />
       <ComponentRef Id="DocsComponent" />
