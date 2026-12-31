@@ -142,7 +142,23 @@ impl ImageView {
     }
 
     fn default_crop(&self) -> Option<PxRect> {
-        ratio_value(self.ratio, self.doc.size()).map(|r| centered_crop(self.doc.size(), r))
+        let size = self.doc.size();
+        match ratio_value(self.ratio, size) {
+            Some(r) => Some(centered_crop(size, r)),
+            None => {
+                // Free crop opens with a centered 90% selection so the crop
+                // frame and handles are immediately visible and actionable.
+                let (iw, ih) = size;
+                let w = (iw * 9 / 10).clamp(1, iw.max(1));
+                let h = (ih * 9 / 10).clamp(1, ih.max(1));
+                Some(PxRect {
+                    x: (iw - w) / 2,
+                    y: (ih - h) / 2,
+                    w,
+                    h,
+                })
+            }
+        }
     }
 }
 
@@ -538,11 +554,11 @@ impl App {
         };
         use ImgBtn::*;
         let groups: &[&[(ImgBtn, i32)]] = if v.crop_mode {
-            &[&[(Ratio, 102), (Apply, 64), (Cancel, 52)]]
+            &[&[(Ratio, 112), (Apply, 76), (Cancel, 66)]]
         } else {
             &[
-                &[(Crop, 42), (RotateL, 36), (RotateR, 36), (FlipH, 44), (FlipV, 44), (Gray, 36), (Half, 34)],
-                &[(Undo, 40), (Fit, 30), (Actual, 38), (Save, 54)],
+                &[(Crop, 48), (RotateL, 44), (RotateR, 44), (FlipH, 52), (FlipV, 52), (Gray, 42), (Half, 44)],
+                &[(Undo, 48), (Fit, 36), (Actual, 48), (Save, 62)],
             ]
         };
         let gap = self.s(3);
@@ -578,10 +594,18 @@ impl App {
             (bar.h - self.s(4)).max(0),
         );
         draw_win11_panel(hdc, panel, self.s(16));
+        let mut prev_right: Option<i32> = None;
         for &(r, id) in &self.layout.hits {
             let HitId::Image(btn) = id else {
                 continue;
             };
+            // Subtle separator between logical button groups.
+            if let Some(pr) = prev_right {
+                if r.x - pr > self.s(6) {
+                    draw_cs6_vsep(hdc, pr + (r.x - pr) / 2, r.cy() - self.s(8), self.s(16));
+                }
+            }
+            prev_right = Some(r.right());
             let label = match btn {
                 ImgBtn::Prev => "<".to_string(),
                 ImgBtn::Next => ">".to_string(),
@@ -601,16 +625,35 @@ impl App {
                 ImgBtn::Save => "Save".to_string(),
             };
             let enabled = btn != ImgBtn::Undo || v.doc.can_undo();
-            draw_cs6_button(
-                hdc,
-                r,
-                &label,
-                self.fonts.ui_small,
-                btn == ImgBtn::Apply,
-                self.hover_id == id,
-                enabled,
-                AE_BLUE,
-            );
+            let hovered = self.hover_id == id;
+            let primary = match btn {
+                ImgBtn::Apply => v.crop.is_some(),
+                ImgBtn::Save => v.doc.is_dirty(),
+                _ => false,
+            };
+            if primary {
+                draw_cs6_accent_button(
+                    hdc,
+                    r,
+                    &label,
+                    self.fonts.ui_bold,
+                    AE_BLUE,
+                    rgb(12, 18, 28),
+                    hovered,
+                    enabled,
+                );
+            } else {
+                draw_cs6_button(
+                    hdc,
+                    r,
+                    &label,
+                    self.fonts.ui_small,
+                    false,
+                    hovered,
+                    enabled,
+                    AE_BLUE,
+                );
+            }
         }
     }
 
@@ -673,14 +716,44 @@ impl App {
                 dim(hdc, IRect::new(canvas.x, cy1, canvas.w, canvas.bottom() - cy1));
                 dim(hdc, IRect::new(canvas.x, cy0, cx0 - canvas.x, cy1 - cy0));
                 dim(hdc, IRect::new(cx1, cy0, canvas.right() - cx1, cy1 - cy0));
-                stroke_rect(hdc, r, CS6_TEXT_BRIGHT);
+                // Rule-of-thirds guides
                 for i in 1..3 {
-                    vline(hdc, r.x + r.w * i / 3, r.y, r.bottom(), CS6_TEXT_DIM);
-                    hline(hdc, r.x, r.right(), r.y + r.h * i / 3, CS6_TEXT_DIM);
+                    vline(hdc, r.x + r.w * i / 3, r.y, r.bottom(), rgb(88, 92, 100));
+                    hline(hdc, r.x, r.right(), r.y + r.h * i / 3, rgb(88, 92, 100));
                 }
-                let k = self.s(8);
+                // Double outline (dark halo + bright line) stays visible on
+                // both dark and bright photos.
+                stroke_rect(hdc, IRect::new(r.x - 1, r.y - 1, r.w + 2, r.h + 2), rgb(0, 0, 0));
+                stroke_rect(hdc, r, CS6_TEXT_BRIGHT);
+                let k = self.s(10);
+                let halo = self.s(4);
                 for (px, py) in [(r.x, r.y), (r.right(), r.y), (r.x, r.bottom()), (r.right(), r.bottom())] {
+                    fill_rect(
+                        hdc,
+                        IRect::new(px - k / 2 - halo / 2, py - k / 2 - halo / 2, k + halo, k + halo),
+                        rgb(0, 0, 0),
+                    );
                     fill_rect(hdc, IRect::new(px - k / 2, py - k / 2, k, k), AE_BLUE);
+                }
+                // Live pixel-size badge inside the selection corner.
+                if let Some(c) = v.crop {
+                    let txt = format!("{} × {}", c.w, c.h);
+                    let tw = measure_text_width(hdc, &txt, self.fonts.ui_small);
+                    let bw = tw + self.s(16);
+                    let bh = self.s(24);
+                    let bx = (r.right() - bw - self.s(8)).max(r.x + self.s(8));
+                    let by = (r.bottom() - bh - self.s(8)).max(r.y + self.s(8));
+                    let badge = IRect::new(bx, by, bw, bh);
+                    fill_round_rect(hdc, badge, self.s(7), rgb(22, 24, 30));
+                    stroke_round_rect(hdc, badge, self.s(7), rgb(78, 84, 100), 1);
+                    draw_text(
+                        hdc,
+                        badge,
+                        &txt,
+                        self.fonts.ui_small,
+                        CS6_TEXT_BRIGHT,
+                        DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+                    );
                 }
             }
         }

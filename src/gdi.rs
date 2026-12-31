@@ -105,12 +105,12 @@ impl FontPack {
     pub fn new(dpi: u32) -> Self {
         let scale = |px: i32| -((px * dpi as i32 + 48) / 96);
         Self {
-            ui: create_font("Segoe UI", scale(12), FW_NORMAL as i32),
-            ui_bold: create_font("Segoe UI", scale(12), FW_SEMIBOLD as i32),
-            ui_small: create_font("Segoe UI", scale(11), FW_NORMAL as i32),
+            ui: create_font("Segoe UI", scale(13), FW_NORMAL as i32),
+            ui_bold: create_font("Segoe UI", scale(13), FW_SEMIBOLD as i32),
+            ui_small: create_font("Segoe UI", scale(12), FW_NORMAL as i32),
             ui_title: create_font("Segoe UI", scale(22), FW_BOLD as i32),
-            mono: create_font("Consolas", scale(11), FW_NORMAL as i32),
-            mono_small: create_font("Consolas", scale(10), FW_NORMAL as i32),
+            mono: create_font("Consolas", scale(12), FW_NORMAL as i32),
+            mono_small: create_font("Consolas", scale(11), FW_NORMAL as i32),
             mono_lcd: create_font("Consolas", scale(13), FW_BOLD as i32),
         }
     }
@@ -1431,6 +1431,27 @@ pub fn draw_plus_icon(hdc: HDC, cx: i32, cy: i32, size: i32, color: u32) {
 pub fn draw_cs6_vsep(hdc: HDC, x: i32, y: i32, h: i32) {
     vline(hdc, x, y, y + h, CS6_BEVEL_LO);
     vline(hdc, x + 1, y, y + h, CS6_LINE_SUBTLE);
+}
+
+/// Small solid downward chevron used for dropdown buttons.
+pub fn draw_chevron_down(hdc: HDC, cx: i32, cy: i32, size: i32, color: u32) {
+    let h = (size * 2 / 3).max(3);
+    let pts = [
+        POINT { x: cx - size / 2, y: cy - h / 2 },
+        POINT { x: cx + size / 2, y: cy - h / 2 },
+        POINT { x: cx, y: cy + h / 2 + 1 },
+    ];
+    fill_poly(hdc, &pts, color, None);
+}
+
+/// Small solid folder glyph for album rows.
+pub fn draw_folder_icon(hdc: HDC, cx: i32, cy: i32, size: i32, color: u32) {
+    let w = size.max(10);
+    let h = (w * 3 / 4).max(7);
+    let x = cx - w / 2;
+    let y = cy - h / 2;
+    fill_round_rect(hdc, IRect::new(x, y - (w / 5).max(2), (w * 2 / 5).max(4), w / 5 + 2), 1, color);
+    fill_round_rect(hdc, IRect::new(x, y, w, h), 2, color);
 }
 
 fn brighten(color: u32, delta: u8) -> u32 {

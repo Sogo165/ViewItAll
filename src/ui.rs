@@ -22,7 +22,7 @@ use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
 };
-use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
 use windows_sys::Win32::System::Memory::{
     GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock,
 };
@@ -74,6 +74,9 @@ const TIMER_HUD: usize = 1;
 /// Fast (~60 fps) timer that only runs while the filmstrip or the nav-button
 /// glow is animating. It kills itself once everything has settled.
 const TIMER_ANIM: usize = 2;
+/// Short-interval timer that waits for the hover dwell delay before showing
+/// a tooltip and hides it again on state changes.
+const TIMER_TIP: usize = 3;
 
 /// Logical (96-dpi) metrics of the Photos-style bottom filmstrip drawer.
 /// It is hidden by default and only slides open when the user toggles it.
@@ -489,6 +492,7 @@ pub struct App {
     library_items: Vec<PathBuf>,
     library_selected: Option<usize>,
     library_albums: Vec<String>,
+    lib_fav_count: usize,
     lib_resume_play: bool,
 
     // Work Area / Trim
@@ -515,6 +519,14 @@ pub struct App {
     /// the video (the parent-window toast was hidden behind the video child).
     toast_popup: HWND,
     toast_alpha: f32,
+    // Hover tooltip for icon-only controls (layered click-through popup).
+    tooltip_popup: HWND,
+    tip_text: String,
+    tip_hit: HitId,
+    tip_anchor: IRect,
+    tip_w: i32,
+    tip_since: Option<Instant>,
+    tip_visible: bool,
     pending_initial: Option<PathBuf>,
     last_title: String,
     layout: LayoutCache,
@@ -535,9 +547,9 @@ impl App {
         } else if !self.show_trim {
             self.s(76)
         } else if !matches!(self.trimmer.current_status(), TrimStatus::Idle) {
-            self.s(159)
+            self.s(168)
         } else {
-            self.s(132)
+            self.s(144)
         }
     }
 
@@ -729,6 +741,237 @@ impl App {
                 hdc,
                 IRect::new(0, 0, w, h),
                 &toast.text,
+                self.fonts.ui_small,
+                CS6_TEXT_BRIGHT,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+            );
+        });
+    }
+
+    /// Short label + shortcut for a hovered control. `None` = no tooltip.
+    fn tooltip_for(&self, id: HitId) -> Option<String> {
+        use ui_image::ImgBtn;
+        let text: &str = match id {
+            HitId::MenuFile => "File",
+            HitId::MenuVideo => "Video",
+            HitId::MenuHelp => "Help",
+            HitId::ListBtn => "Playlist (Ctrl+L)",
+            HitId::InfoBtn => "File info (Tab)",
+            HitId::LibraryBtn => "Library",
+            HitId::FavBtn => {
+                let is_fav = self
+                    .media_action_path()
+                    .is_some_and(|p| crate::library::is_favorite(&p));
+                if is_fav {
+                    "Remove from Favorites"
+                } else {
+                    "Add to Favorites"
+                }
+            }
+            HitId::AlbumAddBtn => "Add to album",
+            HitId::CopyBtn => "Copy (Ctrl+C)",
+            HitId::MoreBtn => "More actions",
+            HitId::UpdateBtn => "Update available",
+            HitId::LibClose => "Back to viewer (Esc)",
+            HitId::LibViewTiles => "Grid view",
+            HitId::LibViewDetails => "List view",
+            HitId::LibExport => "Export as folder",
+            HitId::LibNewAlbum => "Create a new album",
+            HitId::LibTabFavorites => "Favorites",
+            HitId::LibTabAlbum(_) => "Album",
+            HitId::TabList => "Playlist",
+            HitId::TabInfo => "File info",
+            HitId::CloseDock => "Close panel",
+            HitId::ListAdd => "Add files to playlist",
+            HitId::ListClear => "Clear playlist",
+            HitId::ListAutoNext => "Auto-play next file",
+            HitId::PlayPause => "Play / Pause (Space)",
+            HitId::SeekBack => "Back 10 seconds",
+            HitId::SeekFwd => "Forward 10 seconds",
+            HitId::Mute => "Mute (M)",
+            HitId::VolumeTrack => "Volume (mouse wheel)",
+            HitId::SpeedMenu => "Playback speed",
+            HitId::AudioMenu => "Audio track (B)",
+            HitId::SubMenu => "Subtitles (V)",
+            HitId::TrimToggle => {
+                if self.show_trim {
+                    "Hide trim panel (T)"
+                } else {
+                    "Trim video (T)"
+                }
+            }
+            HitId::TrimIn => "Set trim start (I)",
+            HitId::TrimInJump => "Jump to trim start",
+            HitId::TrimOut => "Set trim end (O)",
+            HitId::TrimOutJump => "Jump to trim end",
+            HitId::TrimLoop => "Loop trim range (L)",
+            HitId::TrimReset => "Reset trim range",
+            HitId::TrimModeMenu => "Trim mode",
+            HitId::TrimSubCheck => "Include subtitles",
+            HitId::TrimExport => "Save trimmed video (Ctrl+E)",
+            HitId::TrimStop => "Stop export",
+            HitId::TrimPlayOut => "Play output",
+            HitId::TrimOpenFolder => "Open output folder",
+            HitId::TrimDismiss => "Dismiss",
+            HitId::FilmToggle => {
+                if self.film_open {
+                    "Hide filmstrip"
+                } else {
+                    "Show filmstrip"
+                }
+            }
+            HitId::FsCorner => {
+                if self.fullscreen {
+                    "Exit fullscreen (Esc)"
+                } else {
+                    "Fullscreen (F11)"
+                }
+            }
+            HitId::NavPrev => "Previous (Left)",
+            HitId::NavNext => "Next (Right)",
+            HitId::Image(ImgBtn::Crop) => "Crop (C)",
+            HitId::Image(ImgBtn::Ratio) => "Aspect ratio",
+            HitId::Image(ImgBtn::Apply) => "Apply crop (Enter)",
+            HitId::Image(ImgBtn::Cancel) => "Cancel crop (Esc)",
+            HitId::Image(ImgBtn::RotateL) => "Rotate left (Shift+R)",
+            HitId::Image(ImgBtn::RotateR) => "Rotate right (R)",
+            HitId::Image(ImgBtn::FlipH) => "Flip horizontally (H)",
+            HitId::Image(ImgBtn::FlipV) => "Flip vertically (V)",
+            HitId::Image(ImgBtn::Gray) => "Black & white",
+            HitId::Image(ImgBtn::Half) => "Zoom to 50%",
+            HitId::Image(ImgBtn::Undo) => "Undo (Ctrl+Z)",
+            HitId::Image(ImgBtn::Fit) => "Fit to window (0)",
+            HitId::Image(ImgBtn::Actual) => "Actual size (1)",
+            HitId::Image(ImgBtn::Save) => "Save image (Ctrl+S)",
+            HitId::Image(ImgBtn::Prev) => "Previous (Left)",
+            HitId::Image(ImgBtn::Next) => "Next (Right)",
+            _ => return None,
+        };
+        Some(text.to_string())
+    }
+
+    fn refresh_tooltip(&mut self, hit: HitId) {
+        if hit == self.tip_hit {
+            return;
+        }
+        self.hide_tooltip();
+        self.tip_hit = hit;
+        let Some(text) = self.tooltip_for(hit) else {
+            return;
+        };
+        let anchor = self
+            .layout
+            .rect_of(hit)
+            .unwrap_or(IRect::new(self.mouse_pos.0, self.mouse_pos.1, 1, 1));
+        let tw = unsafe {
+            let hdc = GetDC(self.hwnd);
+            if hdc.is_null() {
+                0
+            } else {
+                let w = measure_text_width(hdc, &text, self.fonts.ui_small);
+                ReleaseDC(self.hwnd, hdc);
+                w
+            }
+        };
+        self.tip_text = text;
+        self.tip_anchor = anchor;
+        self.tip_w = (tw + self.s(18)).max(self.s(34));
+        self.tip_since = Some(Instant::now());
+        unsafe {
+            SetTimer(self.hwnd, TIMER_TIP, 40, None);
+        }
+    }
+
+    fn hide_tooltip(&mut self) {
+        self.tip_since = None;
+        self.tip_anchor = IRect::new(0, 0, 0, 0);
+        if self.tip_visible {
+            self.tip_visible = false;
+            if !self.tooltip_popup.is_null() {
+                unsafe {
+                    ShowWindow(self.tooltip_popup, SW_HIDE);
+                }
+            }
+        }
+        unsafe {
+            KillTimer(self.hwnd, TIMER_TIP);
+        }
+        self.tip_hit = HitId::None;
+        self.tip_text.clear();
+    }
+
+    fn on_tip_timer(&mut self) {
+        if self.tip_visible {
+            return;
+        }
+        let Some(since) = self.tip_since else {
+            unsafe {
+                KillTimer(self.hwnd, TIMER_TIP);
+            }
+            return;
+        };
+        if since.elapsed().as_millis() < 450 {
+            return;
+        }
+        if !self.mouse_in_window
+            || self.hover_id != self.tip_hit
+            || self.tip_text.is_empty()
+            || self.tooltip_popup.is_null()
+            || self.drag_mode != DragMode::None
+        {
+            self.hide_tooltip();
+            return;
+        }
+        let w = self.tip_w.max(self.s(34));
+        let h = self.s(26);
+        let a = self.tip_anchor;
+        let mut x = a.cx() - w / 2;
+        let mut y = a.bottom() + self.s(6);
+        if y + h > self.layout.win_h - self.s(4) {
+            y = a.y - h - self.s(6);
+        }
+        y = y.clamp(self.s(4), (self.layout.win_h - h - self.s(4)).max(self.s(4)));
+        x = x.clamp(self.s(4), (self.layout.win_w - w - self.s(4)).max(self.s(4)));
+        let mut pt = POINT { x, y };
+        unsafe {
+            ClientToScreen(self.hwnd, &mut pt);
+            SetWindowPos(
+                self.tooltip_popup,
+                std::ptr::null_mut(),
+                pt.x,
+                pt.y,
+                w,
+                h,
+                SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOREDRAW,
+            );
+            InvalidateRect(self.tooltip_popup, std::ptr::null(), 0);
+        }
+        self.tip_visible = true;
+        unsafe {
+            KillTimer(self.hwnd, TIMER_TIP);
+        }
+    }
+
+    fn paint_tooltip_layered(&self, hwnd: HWND) {
+        if hwnd.is_null() || !self.tip_visible {
+            return;
+        }
+        let w = self.tip_w.max(self.s(34));
+        let h = self.s(26);
+        let radius = self.s(7) as f32;
+        ui_fx::update_layered_from_gdi(hwnd, w, h, radius, 242, |hdc| {
+            fill_rect(hdc, IRect::new(0, 0, w, h), rgb(31, 34, 41));
+            stroke_round_rect(
+                hdc,
+                IRect::new(0, 0, w, h),
+                radius as i32,
+                rgb(86, 93, 108),
+                1,
+            );
+            draw_text(
+                hdc,
+                IRect::new(0, 0, w, h),
+                &self.tip_text,
                 self.fonts.ui_small,
                 CS6_TEXT_BRIGHT,
                 DT_CENTER | DT_VCENTER | DT_SINGLELINE,
@@ -1113,6 +1356,11 @@ impl App {
 
     fn build_library_layout(&mut self, l: &mut LayoutCache, w: i32, h: i32, top_h: i32) {
         self.library_albums = crate::library::album_names();
+        self.lib_fav_count = crate::library::load()
+            .favorites
+            .iter()
+            .filter(|p| Path::new(p).is_file())
+            .count();
         let tab_missing = matches!(&self.library_tab, LibTab::Album(n) if !self.library_albums.iter().any(|a| a == n));
         if tab_missing {
             self.library_tab = LibTab::Favorites;
@@ -1298,7 +1546,7 @@ impl App {
         draw_text(
             hdc,
             IRect::new(side.x + self.s(16), side.y + self.s(8), (side.w - self.s(56)).max(0), self.s(26)),
-            "LIBRARY",
+            "Collections",
             self.fonts.ui_bold,
             CS6_TEXT_BRIGHT,
             DT_LEFT | DT_VCENTER,
@@ -1311,8 +1559,8 @@ impl App {
             draw_text(
                 hdc,
                 r,
-                "x",
-                self.fonts.ui_small,
+                "×",
+                self.fonts.ui,
                 if hov { AE_RED } else { CS6_TEXT_DIM },
                 DT_CENTER | DT_VCENTER,
             );
@@ -1360,12 +1608,7 @@ impl App {
                 },
                 DT_LEFT | DT_VCENTER,
             );
-            let fav_n = crate::library::load()
-                .favorites
-                .iter()
-                .filter(|p| Path::new(p).is_file())
-                .count()
-                .to_string();
+            let fav_n = self.lib_fav_count.to_string();
             draw_text(
                 hdc,
                 IRect::new(r.right() - self.s(38), r.y, self.s(30), r.h),
@@ -1399,9 +1642,16 @@ impl App {
             } else if hov {
                 fill_round_rect(hdc, r, self.s(9), rgb(36, 39, 47));
             }
+            draw_folder_icon(
+                hdc,
+                r.x + self.s(17),
+                r.cy(),
+                self.s(13),
+                if active { AE_BLUE } else { CS6_TEXT_DIM },
+            );
             draw_text(
                 hdc,
-                IRect::new(r.x + self.s(14), r.y, (r.w - self.s(24)).max(0), r.h),
+                IRect::new(r.x + self.s(32), r.y, (r.w - self.s(42)).max(0), r.h),
                 name,
                 self.fonts.ui_small,
                 if active {
@@ -1418,7 +1668,7 @@ impl App {
             draw_cs6_button(
                 hdc,
                 r,
-                "+ New Album",
+                "+ New album",
                 self.fonts.ui_small,
                 false,
                 self.hover_id == HitId::LibNewAlbum,
@@ -1429,20 +1679,38 @@ impl App {
 
         // Content card
         self.draw_panel(hdc, content, self.s(16));
-        let title = format!(
-            "{}  -  {} item{}",
-            self.library_title(),
-            self.library_items.len(),
-            if self.library_items.len() == 1 { "" } else { "s" }
+        let title = self.library_title();
+        let header_r = IRect::new(
+            content.x + self.s(18),
+            content.y + self.s(6),
+            (content.w - self.s(260)).max(0),
+            self.s(30),
         );
         draw_text(
             hdc,
-            IRect::new(content.x + self.s(18), content.y + self.s(6), (content.w - self.s(260)).max(0), self.s(30)),
+            header_r,
             &title,
             self.fonts.ui_bold,
             CS6_TEXT_BRIGHT,
             DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS,
         );
+        let title_w = measure_text_width(hdc, &title, self.fonts.ui_bold);
+        let count = format!(
+            "· {} item{}",
+            self.library_items.len(),
+            if self.library_items.len() == 1 { "" } else { "s" }
+        );
+        let count_x = header_r.x + title_w + self.s(8);
+        if count_x < header_r.right() - self.s(40) {
+            draw_text(
+                hdc,
+                IRect::new(count_x, header_r.y, (header_r.right() - count_x).max(0), header_r.h),
+                &count,
+                self.fonts.ui_small,
+                CS6_TEXT_DIM,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+            );
+        }
         for (id, label, active) in [
             (HitId::LibViewTiles, "Tiles", self.library_tiles),
             (HitId::LibViewDetails, "Details", !self.library_tiles),
@@ -1465,7 +1733,7 @@ impl App {
             draw_cs6_button(
                 hdc,
                 r,
-                "Export...",
+                "Export…",
                 self.fonts.ui_small,
                 false,
                 self.hover_id == HitId::LibExport && can,
@@ -2718,7 +2986,7 @@ impl App {
             rgb(76, 82, 98),
             1,
         );
-        let txt = format!("{} %", self.osd_pct);
+        let txt = format!("{}%", self.osd_pct);
         draw_text(
             hdc,
             IRect::new(0, self.s(5), w, self.s(32)),
@@ -4618,11 +4886,10 @@ impl App {
                 l.hits
                     .push((IRect::new(rx, cy, audio_w, row_h), HitId::AudioMenu));
             }
-            y += pill_h + self.s(6);
-
-            // Row 3: Compact 1-line Trim Strip (when show_trim)
+            // Row 3: Trim strip card (shared geometry with paint_trim_strip)
             if self.show_trim {
-                let ty = y + self.s(5);
+                let trim_top = bd.y + self.s(98);
+                let ty = trim_top + self.s(6);
                 // Keep trim controls clear of the pinned corner buttons: the
                 // filmstrip toggle on the left (multi-item playlist) and the
                 // fullscreen button on the right.
@@ -4635,7 +4902,7 @@ impl App {
                 };
                 let right_edge = (w - self.s(20) - self.s(34) - self.s(8)).max(tx + self.s(40));
 
-                let in_w = self.s(44);
+                let in_w = self.s(54);
                 l.hits.push((IRect::new(tx, ty, in_w, row_h), HitId::TrimIn));
                 tx += in_w + gap;
 
@@ -4644,41 +4911,46 @@ impl App {
                     .push((IRect::new(tx, ty, pill_w, row_h), HitId::TrimInJump));
                 tx += pill_w + self.s(6);
 
-                let out_w = self.s(50);
+                let out_w = self.s(58);
                 l.hits
                     .push((IRect::new(tx, ty, out_w, row_h), HitId::TrimOut));
                 tx += out_w + gap;
 
                 l.hits
                     .push((IRect::new(tx, ty, pill_w, row_h), HitId::TrimOutJump));
-                tx += pill_w + self.s(70); // leaves room for (dur) + sep
+                tx += pill_w + self.s(92); // leaves room for duration + gap
 
-                let loop_w = self.s(40);
-                l.hits
-                    .push((IRect::new(tx, ty, loop_w, row_h), HitId::TrimLoop));
-                tx += loop_w + gap;
+                // Optional group collapses on narrow windows so the primary
+                // export button never overlaps the trim controls.
+                let compact_trim = w < self.s(880);
+                if !compact_trim {
+                    let loop_w = self.s(44);
+                    l.hits
+                        .push((IRect::new(tx, ty, loop_w, row_h), HitId::TrimLoop));
+                    tx += loop_w + gap;
 
-                let rst_w = self.s(44);
-                l.hits
-                    .push((IRect::new(tx, ty, rst_w, row_h), HitId::TrimReset));
-                tx += rst_w + self.s(10);
+                    let rst_w = self.s(48);
+                    l.hits
+                        .push((IRect::new(tx, ty, rst_w, row_h), HitId::TrimReset));
+                    tx += rst_w + self.s(10);
 
-                let mode_w = self.s(114);
-                l.hits
-                    .push((IRect::new(tx, ty, mode_w, row_h), HitId::TrimModeMenu));
-                tx += mode_w + self.s(6);
+                    let mode_w = self.s(120);
+                    l.hits
+                        .push((IRect::new(tx, ty, mode_w, row_h), HitId::TrimModeMenu));
+                    tx += mode_w + self.s(6);
 
-                let sub_chk_w = self.s(42);
-                l.hits
-                    .push((IRect::new(tx, ty, sub_chk_w, row_h), HitId::TrimSubCheck));
+                    let sub_chk_w = self.s(90);
+                    l.hits
+                        .push((IRect::new(tx, ty, sub_chk_w, row_h), HitId::TrimSubCheck));
+                }
 
-                let exp_w = self.s(102);
+                let exp_w = self.s(106);
                 let exp_x = right_edge - exp_w;
                 l.hits
                     .push((IRect::new(exp_x, ty, exp_w, row_h), HitId::TrimExport));
 
                 if has_trim_status {
-                    let sy = ty + row_h + self.s(5);
+                    let sy = trim_top + self.s(6) + row_h + self.s(4);
                     let sh = self.s(20);
                     match self.trimmer.current_status() {
                         TrimStatus::Running { .. } => {
@@ -5029,7 +5301,7 @@ impl App {
             if let Some(r) = l.rect_of(id) {
                 let hov = self.hover_id == id;
                 if hov {
-                    fill_round_rect(hdc, r, self.s(8), CS6_RAISED);
+                    fill_round_rect(hdc, r, self.s(8), CS6_RAISED_HOVER);
                 }
                 draw_text(
                     hdc,
@@ -5067,7 +5339,7 @@ impl App {
                 hdc,
                 title_r,
                 &title,
-                self.fonts.ui,
+                self.fonts.ui_bold,
                 CS6_TEXT,
                 DT_CENTER | DT_VCENTER | DT_END_ELLIPSIS | DT_SINGLELINE,
             );
@@ -5604,7 +5876,7 @@ impl App {
         if let Some(r) = l.rect_of(HitId::Mute) {
             let hov = self.hover_id == HitId::Mute;
             if hov {
-                fill_round_rect(hdc, r, self.s(8), CS6_RAISED);
+                fill_round_rect(hdc, r, self.s(8), CS6_RAISED_HOVER);
             }
             let icon = if st.muted || st.volume <= 0.1 {
                 VecIcon::Muted
@@ -5652,12 +5924,12 @@ impl App {
             let active = (st.speed - 1.0).abs() > 0.01;
             let hov = self.hover_id == HitId::SpeedMenu;
             if hov {
-                fill_round_rect(hdc, r, self.s(8), CS6_RAISED);
+                fill_round_rect(hdc, r, self.s(8), CS6_RAISED_HOVER);
             }
             draw_text(
                 hdc,
                 r,
-                &format!("{:.1}x", st.speed),
+                &format_speed(st.speed),
                 self.fonts.ui_small,
                 if active {
                     AE_BLUE
@@ -5674,7 +5946,7 @@ impl App {
         if let Some(r) = l.rect_of(HitId::AudioMenu) {
             let hov = self.hover_id == HitId::AudioMenu;
             if hov {
-                fill_round_rect(hdc, r, self.s(8), CS6_RAISED);
+                fill_round_rect(hdc, r, self.s(8), CS6_RAISED_HOVER);
             }
             draw_text(
                 hdc,
@@ -5694,7 +5966,7 @@ impl App {
                 .any(|t| t.track_type == "sub" && t.selected && st.sub_visible);
             let hov = self.hover_id == HitId::SubMenu;
             if hov {
-                fill_round_rect(hdc, r, self.s(8), CS6_RAISED);
+                fill_round_rect(hdc, r, self.s(8), CS6_RAISED_HOVER);
             }
             let col = if sub_on {
                 AE_BLUE
@@ -5923,9 +6195,9 @@ impl App {
         let st = self.state();
         let pad_x = self.s(10);
         let has_status = !matches!(self.trimmer.current_status(), TrimStatus::Idle);
-        let strip_h = if has_status { self.s(56) } else { self.s(32) };
-        let strip_y = l.bottom_dock.bottom() - self.s(6) - strip_h;
-        let strip = IRect::new(pad_x, strip_y, (l.win_w - pad_x * 2).max(40), strip_h);
+        let strip_h = if has_status { self.s(64) } else { self.s(40) };
+        let strip_y = l.bottom_dock.y + self.s(98);
+        let strip = IRect::new(l.bottom_dock.x + pad_x, strip_y, (l.win_w - pad_x * 2).max(40), strip_h);
 
         // Warm gold-tinted glass card so Trim controls stand out from the dock.
         fill_round_rect_vgrad(hdc, strip, self.s(12), rgb(62, 50, 28), rgb(34, 27, 17));
@@ -5946,17 +6218,35 @@ impl App {
             );
         }
 
-        if let Some(r) = l.rect_of(HitId::TrimIn) {
-            draw_cs6_button(
+        let draw_key_btn = |r: IRect, label: &str, key: &str, hovered: bool| {
+            draw_cs6_button_bg(hdc, r, true, hovered, true, AE_GOLD);
+            let lw = measure_text_width(hdc, label, self.fonts.ui_small);
+            let kw = self.s(16);
+            let gap = self.s(5);
+            let total = lw + gap + kw;
+            let x = r.x + (r.w - total) / 2;
+            draw_text(
                 hdc,
-                r,
-                "In [I]",
+                IRect::new(x, r.y, lw, r.h),
+                label,
                 self.fonts.ui_small,
-                true,
-                self.hover_id == HitId::TrimIn,
-                true,
                 AE_GOLD,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE,
             );
+            let kr = IRect::new(x + lw + gap, r.cy() - kw / 2, kw, kw);
+            fill_round_rect(hdc, kr, self.s(4), rgb(28, 23, 15));
+            stroke_round_rect(hdc, kr, self.s(4), rgb(122, 98, 52), 1);
+            draw_text(
+                hdc,
+                kr,
+                key,
+                self.fonts.mono_small,
+                rgb(214, 188, 132),
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+            );
+        };
+        if let Some(r) = l.rect_of(HitId::TrimIn) {
+            draw_key_btn(r, "In", "I", self.hover_id == HitId::TrimIn);
         }
         if let Some(r) = l.rect_of(HitId::TrimInJump) {
             fill_round_rect(hdc, r, self.s(8), rgb(28, 23, 15));
@@ -5981,16 +6271,7 @@ impl App {
             );
         }
         if let Some(r) = l.rect_of(HitId::TrimOut) {
-            draw_cs6_button(
-                hdc,
-                r,
-                "Out [O]",
-                self.fonts.ui_small,
-                true,
-                self.hover_id == HitId::TrimOut,
-                true,
-                AE_GOLD,
-            );
+            draw_key_btn(r, "Out", "O", self.hover_id == HitId::TrimOut);
         }
         if let Some(r) = l.rect_of(HitId::TrimOutJump) {
             fill_round_rect(hdc, r, self.s(8), rgb(28, 23, 15));
@@ -6017,11 +6298,11 @@ impl App {
             let clip_dur = (self.trim_end - self.trim_start).max(0.0);
             draw_text(
                 hdc,
-                IRect::new(r.right() + self.s(5), r.y, self.s(60), r.h),
-                &format!("({})", format_time_short_ms(clip_dur)),
+                IRect::new(r.right() + self.s(6), r.y, self.s(86), r.h),
+                &format!("Dur {}", format_time_short_ms(clip_dur)),
                 self.fonts.mono,
-                AE_GOLD,
-                DT_LEFT | DT_VCENTER,
+                rgb(214, 190, 140),
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE,
             );
         }
 
@@ -6046,35 +6327,76 @@ impl App {
                 false,
                 self.hover_id == HitId::TrimReset,
                 true,
-                AE_BLUE,
+                AE_GOLD,
             );
         }
         if let Some(r) = l.rect_of(HitId::TrimModeMenu) {
             let lbl = match self.trim_mode {
-                TrimMode::LosslessCopy => "Lossless Copy v",
-                TrimMode::FrameAccurateMatchBitrate => "Frame Accurate v",
+                TrimMode::LosslessCopy => "Lossless copy",
+                TrimMode::FrameAccurateMatchBitrate => "Frame accurate",
             };
-            draw_cs6_button(
+            let hov = self.hover_id == HitId::TrimModeMenu;
+            draw_cs6_button_bg(hdc, r, false, hov, true, AE_GOLD);
+            draw_text(
                 hdc,
-                r,
+                IRect::new(r.x + self.s(8), r.y, (r.w - self.s(26)).max(0), r.h),
                 lbl,
                 self.fonts.ui_small,
-                false,
-                self.hover_id == HitId::TrimModeMenu,
-                true,
-                AE_BLUE,
+                if hov { CS6_TEXT_BRIGHT } else { CS6_TEXT },
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+            );
+            draw_chevron_down(
+                hdc,
+                r.right() - self.s(14),
+                r.cy(),
+                self.s(8),
+                if hov { CS6_TEXT_BRIGHT } else { CS6_TEXT_DIM },
             );
         }
         if let Some(r) = l.rect_of(HitId::TrimSubCheck) {
-            draw_cs6_button(
+            let hov = self.hover_id == HitId::TrimSubCheck;
+            draw_cs6_button_bg(hdc, r, false, hov, true, AE_GOLD);
+            let box_s = self.s(14);
+            let bx = r.x + self.s(8);
+            let by = r.cy() - box_s / 2;
+            let br = IRect::new(bx, by, box_s, box_s);
+            if self.trim_include_subs {
+                fill_round_rect(hdc, br, self.s(3), AE_GOLD);
+                let c = rgb(24, 19, 10);
+                let p = |u: f32, v: f32| POINT {
+                    x: bx + (u * box_s as f32).round() as i32,
+                    y: by + (v * box_s as f32).round() as i32,
+                };
+                let pts = [
+                    p(0.18, 0.52),
+                    p(0.42, 0.76),
+                    p(0.84, 0.26),
+                    p(0.70, 0.14),
+                    p(0.42, 0.50),
+                    p(0.30, 0.39),
+                ];
+                fill_poly(hdc, &pts, c, None);
+            } else {
+                stroke_round_rect(
+                    hdc,
+                    br,
+                    self.s(3),
+                    if hov { CS6_TEXT } else { CS6_TEXT_DIM },
+                    1,
+                );
+            }
+            let tx = bx + box_s + self.s(7);
+            draw_text(
                 hdc,
-                r,
-                if self.trim_include_subs { "[x] Sub" } else { "[ ] Sub" },
+                IRect::new(tx, r.y, (r.right() - tx - self.s(4)).max(0), r.h),
+                "Subtitles",
                 self.fonts.ui_small,
-                self.trim_include_subs,
-                self.hover_id == HitId::TrimSubCheck,
-                true,
-                AE_BLUE,
+                if self.trim_include_subs {
+                    CS6_TEXT_BRIGHT
+                } else {
+                    CS6_TEXT
+                },
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE,
             );
         }
         if let Some(r) = l.rect_of(HitId::TrimExport) {
@@ -6085,7 +6407,7 @@ impl App {
             draw_cs6_accent_button(
                 hdc,
                 r,
-                "Save Trim...",
+                "Save trim…",
                 self.fonts.ui_bold,
                 AE_GOLD,
                 rgb(18, 14, 8),
@@ -6096,7 +6418,7 @@ impl App {
 
         // Status row (running / done / failed)
         if has_status {
-            let sy = strip.y + self.s(32);
+            let sy = strip.y + self.s(38);
             let sh = self.s(20);
             let sx = strip.x + self.s(6);
             match self.trimmer.current_status() {
@@ -6199,7 +6521,7 @@ impl App {
                         draw_cs6_button(
                             hdc,
                             r,
-                            "x",
+                            "×",
                             self.fonts.ui_small,
                             false,
                             self.hover_id == HitId::TrimDismiss,
@@ -6221,7 +6543,7 @@ impl App {
                         draw_cs6_button(
                             hdc,
                             r,
-                            "x",
+                            "×",
                             self.fonts.ui_small,
                             false,
                             self.hover_id == HitId::TrimDismiss,
@@ -6243,7 +6565,7 @@ impl App {
                         draw_cs6_button(
                             hdc,
                             r,
-                            "x",
+                            "×",
                             self.fonts.ui_small,
                             false,
                             self.hover_id == HitId::TrimDismiss,
@@ -6332,16 +6654,16 @@ impl App {
         let cmd = self.show_popup_menu(
             HitId::MenuFile,
             &[
-                (1, "Open File...\tCtrl+O", true, false),
-                (2, "Open URL...\tCtrl+U", true, false),
+                (1, "Open file…\tCtrl+O", true, false),
+                (2, "Open URL…\tCtrl+U", true, false),
                 (0, "", true, false),
-                (8, "Save Image...\tCtrl+S", is_image, false),
-                (3, "Load Subtitle...", loaded, false),
-                (4, "Save Trim...\tCtrl+E", loaded && has_source, false),
+                (8, "Save image…\tCtrl+S", is_image, false),
+                (3, "Load subtitle…", loaded, false),
+                (4, "Save trim…\tCtrl+E", loaded && has_source, false),
                 (5, "Snapshot PNG\tShift+S", loaded, false),
                 (0, "", true, false),
-                (6, "Open File Location", has_path, false),
-                (7, "Exit", true, false),
+                (6, "Open file location", has_path, false),
+                (7, "Exit\tCtrl+Q", true, false),
             ],
         );
         match cmd {
@@ -6491,7 +6813,7 @@ impl App {
     fn open_speed_menu(&mut self) {
         let cur = self.state().speed;
         let speeds = [0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0];
-        let labels: Vec<String> = speeds.iter().map(|s| format!("{:.2}x", s)).collect();
+        let labels: Vec<String> = speeds.iter().map(|s| format_speed(*s)).collect();
         let items: Vec<(u32, &str, bool, bool)> = speeds
             .iter()
             .enumerate()
@@ -6683,6 +7005,7 @@ impl App {
 
     fn on_lbutton_down(&mut self, x: i32, y: i32) {
         self.last_interaction = Instant::now();
+        self.hide_tooltip();
         self.hide_timeline_preview();
         self.hide_end_overlay();
         let hit = self.layout.hit_test(x, y);
@@ -7091,6 +7414,7 @@ impl App {
                 self.hover_id = new;
                 self.invalidate_all();
             }
+            self.refresh_tooltip(new);
             return;
         }
 
@@ -7175,6 +7499,9 @@ impl App {
         let hover_changed = new_hover != self.hover_id;
         if hover_changed || new_hover == HitId::Timeline {
             self.hover_id = new_hover;
+            if hover_changed {
+                self.refresh_tooltip(new_hover);
+            }
             self.update_timeline_preview();
             let film_part = |h: HitId| {
                 matches!(
@@ -7928,6 +8255,7 @@ impl App {
                 self.nav_target_left = 0.0;
                 self.nav_target_right = 0.0;
                 self.chrome_visible = false;
+                self.hide_tooltip();
                 self.hide_timeline_preview();
                 self.ensure_anim_timer();
             }
@@ -8342,6 +8670,24 @@ unsafe extern "system" fn preview_wnd_proc(
             }
             return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
         }
+        if hwnd == app.tooltip_popup {
+            if msg == WM_MOUSEACTIVATE {
+                return MA_NOACTIVATE as LRESULT;
+            }
+            if msg == WM_ERASEBKGND {
+                return 1;
+            }
+            if msg == WM_PAINT {
+                unsafe {
+                    let mut ps: PAINTSTRUCT = std::mem::zeroed();
+                    let _hdc = BeginPaint(hwnd, &mut ps);
+                    app.paint_tooltip_layered(hwnd);
+                    EndPaint(hwnd, &ps);
+                }
+                return 0;
+            }
+            return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+        }
         if hwnd == app.end_popup {
             if msg == WM_MOUSEACTIVATE {
                 return MA_NOACTIVATE as LRESULT;
@@ -8446,8 +8792,68 @@ unsafe extern "system" fn preview_wnd_proc(
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
     }
 }
+/// Undocumented-but-stable uxtheme.dll ordinals used by Windows 10 1903+ and
+/// Windows 11 to opt the process into the dark native theme (context menus,
+/// message boxes, common dialogs). Feature-detected; a missing ordinal is a
+/// harmless no-op.
+unsafe fn uxtheme_ordinal(ordinal: usize) -> Option<unsafe extern "system" fn() -> isize> {
+    unsafe {
+        let name = to_wide("uxtheme.dll");
+        let mut module = GetModuleHandleW(name.as_ptr());
+        if module.is_null() {
+            // uxtheme is not loaded until the first themed control appears;
+            // load it explicitly so the dark-mode opt-in takes effect early.
+            module = LoadLibraryW(name.as_ptr());
+        }
+        if module.is_null() {
+            return None;
+        }
+        GetProcAddress(module, ordinal as *const u8)
+    }
+}
+
+/// Opt the whole process into dark native controls before any window exists.
+fn enable_dark_app_mode() {
+    unsafe {
+        if let Some(proc_) = uxtheme_ordinal(135) {
+            // SetPreferredAppMode(ForceDark = 2)
+            let set_preferred: unsafe extern "system" fn(i32) -> i32 =
+                std::mem::transmute(proc_);
+            set_preferred(2);
+        }
+        if let Some(proc_) = uxtheme_ordinal(136) {
+            // FlushMenuThemes()
+            let flush: unsafe extern "system" fn() = std::mem::transmute(proc_);
+            flush();
+        }
+    }
+}
+
+/// Allow the dark theme for a specific window (menus owned by it, scrollbars).
+fn allow_dark_mode_for_window(hwnd: HWND) {
+    if hwnd.is_null() {
+        return;
+    }
+    unsafe {
+        if let Some(proc_) = uxtheme_ordinal(133) {
+            // AllowDarkModeForWindow(hwnd, allow = true)
+            let allow: unsafe extern "system" fn(HWND, i32) -> i32 =
+                std::mem::transmute(proc_);
+            allow(hwnd, 1);
+        }
+    }
+}
+
+/// Compact playback-speed label: 1 -> "1x", 1.5 -> "1.5x", 0.25 -> "0.25x".
+fn format_speed(speed: f64) -> String {
+    let txt = format!("{:.2}", speed);
+    let trimmed = txt.trim_end_matches('0').trim_end_matches('.');
+    format!("{}x", trimmed)
+}
+
 pub fn run(initial_file: Option<PathBuf>) {
     unsafe {
+        enable_dark_app_mode();
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 
         let hinstance = GetModuleHandleW(std::ptr::null());
@@ -8558,6 +8964,7 @@ pub fn run(initial_file: Option<PathBuf>) {
         if hwnd.is_null() {
             return;
         }
+        allow_dark_mode_for_window(hwnd);
 
         // Native Windows 10/11 dark titlebar + rounded Windows 11 corners
         let dark: i32 = 1;
@@ -8646,6 +9053,9 @@ pub fn run(initial_file: Option<PathBuf>) {
             WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
         );
         let toast_popup = make_popup(
+            WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+        );
+        let tooltip_popup = make_popup(
             WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
         );
 
@@ -8742,6 +9152,7 @@ pub fn run(initial_file: Option<PathBuf>) {
             library_items: Vec::new(),
             library_selected: None,
             library_albums: Vec::new(),
+            lib_fav_count: 0,
             lib_resume_play: false,
             trim_start: 0.0,
             trim_end: 0.0,
@@ -8759,6 +9170,13 @@ pub fn run(initial_file: Option<PathBuf>) {
             toast: None,
             toast_popup,
             toast_alpha: 0.0,
+            tooltip_popup,
+            tip_text: String::new(),
+            tip_hit: HitId::None,
+            tip_anchor: IRect::new(0, 0, 0, 0),
+            tip_w: 0,
+            tip_since: None,
+            tip_visible: false,
             pending_initial: initial_file,
             last_title: "ViewItAll".to_string(),
             layout: LayoutCache::default(),
@@ -8912,6 +9330,8 @@ unsafe extern "system" fn main_wnd_proc(
                 app.on_timer();
             } else if wparam == TIMER_ANIM {
                 app.on_anim_timer();
+            } else if wparam == TIMER_TIP {
+                app.on_tip_timer();
             }
             0
         }
@@ -8986,6 +9406,7 @@ unsafe extern "system" fn main_wnd_proc(
         }
         WM_MOUSELEAVE_MSG => {
             app.mouse_in_window = false;
+            app.hide_tooltip();
             app.hide_timeline_preview();
             app.set_nav_target(true, 0.0);
             app.set_nav_target(false, 0.0);
@@ -9197,6 +9618,7 @@ fn show_choice_dialog(
             DeleteObject(bg_brush);
             return 0;
         }
+        allow_dark_mode_for_window(dlg);
         let dark: i32 = 1;
         let _ = DwmSetWindowAttribute(
             dlg,
@@ -9561,6 +9983,7 @@ fn show_text_input_modal(
         if dlg.is_null() {
             return None;
         }
+        allow_dark_mode_for_window(dlg);
         let dark: i32 = 1;
         let _ = DwmSetWindowAttribute(
             dlg,
@@ -9724,6 +10147,7 @@ fn show_url_input_modal(owner: HWND, hinstance: HINSTANCE) -> Option<String> {
         if dlg.is_null() {
             return None;
         }
+        allow_dark_mode_for_window(dlg);
         let dark: i32 = 1;
         let _ = DwmSetWindowAttribute(
             dlg,
