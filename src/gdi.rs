@@ -1,6 +1,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use windows_sys::Win32::Foundation::{POINT, RECT};
 use windows_sys::Win32::Graphics::Gdi::*;
 
@@ -8,36 +9,84 @@ pub const fn rgb(r: u8, g: u8, b: u8) -> u32 {
     (r as u32) | ((g as u32) << 8) | ((b as u32) << 16)
 }
 
-// Clean, modern dark palette (Photos-inspired; Win32 COLORREF 0x00BBGGRR)
-pub const CS6_GUTTER: u32 = rgb(16, 16, 18);
-pub const CS6_COMP_BG: u32 = rgb(9, 9, 11);
-pub const CS6_WELL: u32 = rgb(28, 29, 32);
-pub const CS6_BAR: u32 = rgb(18, 18, 20);
-pub const CS6_PANEL: u32 = rgb(20, 20, 22);
-pub const CS6_PANEL_ALT: u32 = rgb(26, 27, 30);
-pub const CS6_RAISED: u32 = rgb(32, 33, 36);
-pub const CS6_RAISED_HOVER: u32 = rgb(52, 54, 58);
-pub const CS6_PRESSED: u32 = rgb(42, 44, 48);
-pub const CS6_BEVEL_HI: u32 = rgb(64, 66, 70);
-pub const CS6_BEVEL_LO: u32 = rgb(38, 40, 44);
-pub const CS6_LINE_SUBTLE: u32 = rgb(46, 48, 52);
+// Fluent dark palette shared with VoluHUD's calm translucent look:
+// charcoal glass surfaces, soft white hairlines, muted mauve accent.
+pub const CS6_GUTTER: u32 = rgb(22, 22, 26);
+pub const CS6_COMP_BG: u32 = rgb(16, 16, 20);
+pub const CS6_WELL: u32 = rgb(30, 31, 36);
+pub const CS6_BAR: u32 = rgb(24, 24, 28);
+pub const CS6_PANEL: u32 = rgb(34, 34, 39);
+pub const CS6_PANEL_ALT: u32 = rgb(40, 40, 46);
+pub const CS6_RAISED: u32 = rgb(44, 44, 50);
+pub const CS6_RAISED_HOVER: u32 = rgb(60, 59, 66);
+pub const CS6_PRESSED: u32 = rgb(52, 51, 58);
+pub const CS6_BEVEL_HI: u32 = rgb(74, 74, 82);
+pub const CS6_BEVEL_LO: u32 = rgb(46, 46, 52);
+pub const CS6_LINE_SUBTLE: u32 = rgb(58, 58, 66);
 
-pub const CS6_TEXT: u32 = rgb(224, 226, 229);
-pub const CS6_TEXT_BRIGHT: u32 = rgb(248, 249, 250);
-pub const CS6_TEXT_DIM: u32 = rgb(156, 160, 166);
-pub const CS6_TEXT_DISABLED: u32 = rgb(128, 132, 140);
+pub const CS6_TEXT: u32 = rgb(228, 229, 233);
+pub const CS6_TEXT_BRIGHT: u32 = rgb(250, 250, 252);
+pub const CS6_TEXT_DIM: u32 = rgb(164, 166, 174);
+pub const CS6_TEXT_DISABLED: u32 = rgb(126, 128, 136);
 
-pub const AE_BLUE: u32 = rgb(138, 180, 248);
-pub const AE_GOLD: u32 = rgb(240, 180, 80);
-pub const AE_CTI_RED: u32 = rgb(138, 180, 248);
-pub const AE_FOOTAGE_BAR: u32 = rgb(90, 118, 156);
-pub const AE_FOOTAGE_HI: u32 = rgb(124, 152, 192);
-pub const AE_FOOTAGE_DIM: u32 = rgb(40, 44, 50);
-pub const AE_WORKAREA_BAR: u32 = rgb(62, 74, 92);
-pub const AE_GREEN: u32 = rgb(129, 201, 149);
-pub const AE_RED: u32 = rgb(242, 139, 130);
-pub const AE_PURPLE: u32 = rgb(195, 155, 245);
-pub const AE_PURPLE_BG: u32 = rgb(40, 32, 56);
+pub use crate::settings::ACCENT_OPTIONS;
+
+pub const AE_BLUE: u32 = rgb(190, 156, 184);
+pub const AE_GOLD: u32 = rgb(226, 172, 118);
+
+static ACCENT_RGB: AtomicU32 = AtomicU32::new(AE_BLUE);
+static PANEL_OPACITY_PCT: AtomicU32 = AtomicU32::new(80);
+static BACKDROP_GLOW: AtomicBool = AtomicBool::new(true);
+
+/// Current accent color (user-selectable in Settings; mauve by default).
+pub fn accent() -> u32 {
+    ACCENT_RGB.load(Ordering::Relaxed)
+}
+
+pub fn set_accent_rgb(c: u32) {
+    ACCENT_RGB.store(c, Ordering::Relaxed);
+}
+
+pub fn accent_color_for_key(key: &str) -> u32 {
+    ACCENT_OPTIONS
+        .iter()
+        .find(|(k, _, _)| *k == key)
+        .map(|(_, _, c)| *c)
+        .unwrap_or(AE_BLUE)
+}
+
+/// Card body opacity (0.50..=1.00), 0.80 by default.
+pub fn panel_opacity() -> f32 {
+    PANEL_OPACITY_PCT.load(Ordering::Relaxed) as f32 / 100.0
+}
+
+pub fn set_panel_opacity_pct(pct: u32) {
+    PANEL_OPACITY_PCT.store(pct.clamp(50, 100), Ordering::Relaxed);
+}
+
+pub fn backdrop_glow() -> bool {
+    BACKDROP_GLOW.load(Ordering::Relaxed)
+}
+
+pub fn set_backdrop_glow(on: bool) {
+    BACKDROP_GLOW.store(on, Ordering::Relaxed);
+}
+
+/// Push the appearance subset of preferences into the globals read by paint code.
+pub fn apply_appearance(prefs: &crate::settings::Prefs) {
+    set_accent_rgb(accent_color_for_key(&prefs.accent));
+    set_panel_opacity_pct(prefs.panel_opacity as u32);
+    set_backdrop_glow(prefs.backdrop_glow);
+}
+pub const AE_CTI_RED: u32 = rgb(190, 156, 184);
+pub const AE_FOOTAGE_BAR: u32 = rgb(122, 106, 132);
+pub const AE_FOOTAGE_HI: u32 = rgb(160, 140, 170);
+pub const AE_FOOTAGE_DIM: u32 = rgb(44, 44, 52);
+pub const AE_WORKAREA_BAR: u32 = rgb(72, 68, 82);
+pub const AE_GREEN: u32 = rgb(142, 200, 162);
+pub const AE_RED: u32 = rgb(238, 142, 148);
+pub const AE_PURPLE: u32 = rgb(190, 156, 184);
+pub const AE_PURPLE_BG: u32 = rgb(42, 34, 48);
 
 #[derive(Debug, Clone, Copy)]
 pub enum VecIcon {
@@ -105,12 +154,12 @@ impl FontPack {
     pub fn new(dpi: u32) -> Self {
         let scale = |px: i32| -((px * dpi as i32 + 48) / 96);
         Self {
-            ui: create_font("Segoe UI", scale(13), FW_NORMAL as i32),
-            ui_bold: create_font("Segoe UI", scale(13), FW_SEMIBOLD as i32),
-            ui_small: create_font("Segoe UI", scale(12), FW_NORMAL as i32),
-            ui_title: create_font("Segoe UI", scale(22), FW_BOLD as i32),
-            mono: create_font("Consolas", scale(12), FW_NORMAL as i32),
-            mono_small: create_font("Consolas", scale(11), FW_NORMAL as i32),
+            ui: create_font("Segoe UI Variable Text", scale(14), FW_NORMAL as i32),
+            ui_bold: create_font("Segoe UI Variable Text", scale(14), FW_SEMIBOLD as i32),
+            ui_small: create_font("Segoe UI Variable Text", scale(12), FW_NORMAL as i32),
+            ui_title: create_font("Segoe UI Variable Text", scale(20), FW_SEMIBOLD as i32),
+            mono: create_font("Consolas", scale(13), FW_NORMAL as i32),
+            mono_small: create_font("Consolas", scale(12), FW_NORMAL as i32),
             mono_lcd: create_font("Consolas", scale(13), FW_BOLD as i32),
         }
     }
@@ -182,6 +231,19 @@ pub fn fill_rect(hdc: HDC, r: IRect, color: u32) {
         let wr = r.to_win();
         FillRect(hdc, &wr, brush);
         DeleteObject(brush);
+    }
+}
+
+/// Vertical gradient fill (top -> bottom) using 1 px horizontal bands.
+pub fn fill_vgradient(hdc: HDC, r: IRect, top: u32, bottom: u32) {
+    if r.w <= 0 || r.h <= 1 {
+        fill_rect(hdc, r, top);
+        return;
+    }
+    for iy in 0..r.h {
+        let t = iy as f32 / (r.h - 1) as f32;
+        let col = blend_rgb(top, bottom, t);
+        fill_rect(hdc, IRect::new(r.x, r.y + iy, r.w, 1), col);
     }
 }
 
@@ -371,6 +433,31 @@ fn blend_argb_pixels(hdc: HDC, x: i32, y: i32, w: i32, h: i32, pixels: &[u32]) {
         SelectObject(mem, old);
         DeleteDC(mem);
         DeleteObject(hbmp);
+    }
+}
+
+/// Copy opaque BGRA pixels (0x00RRGGBB) straight onto `hdc` at (x, y) via
+/// SetDIBitsToDevice — used for the per-pixel Mica-like backdrop gradient.
+pub fn blit_bgra_pixels(hdc: HDC, x: i32, y: i32, w: i32, h: i32, pixels: &[u32]) {
+    if w <= 0 || h <= 0 || pixels.len() < (w * h) as usize {
+        return;
+    }
+    unsafe {
+        let bi = make_dib_info(w, h);
+        SetDIBitsToDevice(
+            hdc,
+            x,
+            y,
+            w as u32,
+            h as u32,
+            0,
+            0,
+            0,
+            h as u32,
+            pixels.as_ptr() as *const c_void,
+            &bi,
+            DIB_RGB_COLORS,
+        );
     }
 }
 
@@ -651,100 +738,72 @@ fn over_px(canvas: &mut [[f32; 4]], cw: i32, ch: i32, px: i32, py: i32, col: [f3
     c[3] = a + c[3] * ia;
 }
 
-/// Render the full glass card (soft double shadow, vertical gradient body, top
-/// sheen, hairline border) into a premultiplied ARGB buffer. The returned
-/// buffer covers `w + 4` x `h + 4` pixels and is anchored at `(r.x - 2, r.y - 1)`.
-fn render_win11_panel_pixels(w: i32, h: i32, radius: i32) -> (i32, i32, Vec<u32>) {
-    let out_w = w + 4;
-    let out_h = h + 4;
+const PANEL_PAD: i32 = 10;
+
+/// Render a Fluent translucent card (soft layered drop shadow, flat
+/// translucent charcoal body, 1 px translucent white hairline border) into a
+/// premultiplied ARGB buffer. Covers `w + 2*PANEL_PAD` x `h + 2*PANEL_PAD`
+/// pixels anchored at `(r.x - PANEL_PAD, r.y - PANEL_PAD)`.
+fn render_win11_panel_pixels(w: i32, h: i32, radius: i32, body_a: f32) -> (i32, i32, Vec<u32>) {
+    let pad = PANEL_PAD;
+    let out_w = w + pad * 2;
+    let out_h = h + pad * 2;
     let rad = radius.max(0).min(w / 2).min(h / 2) as f32;
     let n = (out_w * out_h) as usize;
     let mut c = vec![[0.0f32; 4]; n];
     let (fw, fh) = (w as f32, h as f32);
 
-    // 1. Soft outer shadow.
-    {
-        let (r1w, r1h, r1r) = ((w + 4) as f32, (h + 4) as f32, (radius + 2).max(0) as f32);
-        let col = [5.0, 6.0, 8.0];
+    // 1. Soft layered drop shadow (falls off smoothly, shifted 1.5 px down).
+    let layers = 8.0f32;
+    for k in (1..=8).rev() {
+        let grow = k as f32;
+        let fall = 1.0 - k as f32 / (layers + 1.0);
+        let a = 0.22 * fall * fall;
+        if a <= 0.0 {
+            continue;
+        }
+        let (rx, ry, rw, rh, rr) = (
+            pad as f32 - grow,
+            pad as f32 - grow + 1.5,
+            fw + 2.0 * grow,
+            fh + 2.0 * grow,
+            rad + grow,
+        );
         for iy in 0..out_h {
             let fy = iy as f32 + 0.5;
             for ix in 0..out_w {
                 let fx = ix as f32 + 0.5;
-                let sd = sd_round_rect(fx, fy, 0.0, 0.0, r1w, r1h, r1r);
-                let cov = (0.5 - sd).clamp(0.0, 1.0) * 0.55;
+                let sd = sd_round_rect(fx, fy, rx, ry, rw, rh, rr);
+                let cov = (0.5 - sd).clamp(0.0, 1.0) * a;
                 if cov > 0.0 {
-                    over_px(&mut c, out_w, out_h, ix, iy, col, cov);
+                    over_px(&mut c, out_w, out_h, ix, iy, [0.0, 0.0, 0.0], cov);
                 }
             }
         }
     }
-    // 2. Tight inner shadow.
-    {
-        let (r2w, r2h, r2r) = ((w + 2) as f32, (h + 2) as f32, (radius + 1).max(0) as f32);
-        let col = [11.0, 12.0, 15.0];
-        for iy in 0..out_h {
-            let fy = iy as f32 + 0.5;
-            for ix in 0..out_w {
-                let fx = ix as f32 + 0.5;
-                let sd = sd_round_rect(fx, fy, 1.0, 1.0, r2w, r2h, r2r);
-                let cov = (0.5 - sd).clamp(0.0, 1.0) * 0.80;
-                if cov > 0.0 {
-                    over_px(&mut c, out_w, out_h, ix, iy, col, cov);
-                }
+    // 2. Flat translucent charcoal body (VoluHUD-style glass surface).
+    let body = [34.0f32, 34.0, 39.0];
+    for iy in 0..out_h {
+        let fy = iy as f32 + 0.5;
+        for ix in 0..out_w {
+            let fx = ix as f32 + 0.5;
+            let sd = sd_round_rect(fx, fy, pad as f32, pad as f32, fw, fh, rad);
+            let cov = (0.5 - sd).clamp(0.0, 1.0) * body_a.clamp(0.0, 1.0);
+            if cov > 0.0 {
+                over_px(&mut c, out_w, out_h, ix, iy, body, cov);
             }
         }
     }
-    // 3. Glass body (vertical gradient).
-    {
-        let top = [32.0f32, 35.0, 43.0];
-        let bot = [21.0f32, 23.0, 28.0];
-        for iy in 0..out_h {
-            let fy = iy as f32 + 0.5;
-            let t = ((fy - 1.0) / fh).clamp(0.0, 1.0);
-            let col = [
-                top[0] + (bot[0] - top[0]) * t,
-                top[1] + (bot[1] - top[1]) * t,
-                top[2] + (bot[2] - top[2]) * t,
-            ];
-            for ix in 0..out_w {
-                let fx = ix as f32 + 0.5;
-                let sd = sd_round_rect(fx, fy, 2.0, 1.0, fw, fh, rad);
-                let cov = (0.5 - sd).clamp(0.0, 1.0);
-                if cov > 0.0 {
-                    over_px(&mut c, out_w, out_h, ix, iy, col, cov);
-                }
-            }
-        }
-    }
-    // 4. Glass top sheen.
-    if w > radius * 2 + 8 {
-        let sw = w - radius * 2;
-        let sheen_col = [66.0, 72.0, 86.0];
-        for iy in 0..out_h {
-            let fy = iy as f32 + 0.5;
-            for ix in 0..out_w {
-                let fx = ix as f32 + 0.5;
-                let sd = sd_round_rect(fx, fy, (radius + 2) as f32, 2.0, sw as f32, 1.0, 0.0);
-                let cov = (0.5 - sd).clamp(0.0, 1.0) * 0.85;
-                if cov > 0.0 {
-                    over_px(&mut c, out_w, out_h, ix, iy, sheen_col, cov);
-                }
-            }
-        }
-    }
-    // 5. Hairline border.
-    {
-        let col = [52.0, 56.0, 66.0];
-        for iy in 0..out_h {
-            let fy = iy as f32 + 0.5;
-            for ix in 0..out_w {
-                let fx = ix as f32 + 0.5;
-                let sd = sd_round_rect(fx, fy, 2.0, 1.0, fw, fh, rad);
-                let band = sd.max(-sd - 1.0);
-                let cov = (0.5 - band).clamp(0.0, 1.0);
-                if cov > 0.0 {
-                    over_px(&mut c, out_w, out_h, ix, iy, col, cov);
-                }
+    // 3. Hairline translucent white border (top edge slightly brighter).
+    for iy in 0..out_h {
+        let fy = iy as f32 + 0.5;
+        for ix in 0..out_w {
+            let fx = ix as f32 + 0.5;
+            let sd = sd_round_rect(fx, fy, pad as f32, pad as f32, fw, fh, rad);
+            let band = sd.max(-sd - 1.0);
+            let cov = (0.5 - band).clamp(0.0, 1.0) * 0.14;
+            if cov > 0.0 {
+                over_px(&mut c, out_w, out_h, ix, iy, [255.0, 255.0, 255.0], cov);
             }
         }
     }
@@ -752,34 +811,40 @@ fn render_win11_panel_pixels(w: i32, h: i32, radius: i32) -> (i32, i32, Vec<u32>
     let mut px = vec![0u32; n];
     for i in 0..n {
         let q = c[i];
-        let a8 = (q[3].clamp(0.0, 255.0) + 0.5) as u32;
+        let a8 = (q[3].clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
         if a8 == 0 {
             continue;
         }
         let r8 = q[0].clamp(0.0, 255.0) as u32;
         let g8 = q[1].clamp(0.0, 255.0) as u32;
         let b8 = q[2].clamp(0.0, 255.0) as u32;
-        px[i] = (a8.min(255) << 24) | ((r8 as u32) << 16) | ((g8 as u32) << 8) | b8;
+        px[i] = (a8.min(255) << 24) | (r8 << 16) | (g8 << 8) | b8;
     }
     (out_w, out_h, px)
 }
 
-/// Floating Windows 11 style glass card: soft shadow, subtle vertical sheen,
-/// smooth rounded corners, top highlight and a hairline border. Cached.
+/// Floating Windows 11 style translucent card: soft shadow, flat charcoal
+/// glass, smooth rounded corners and a hairline white border. Cached.
 pub fn draw_win11_panel(hdc: HDC, r: IRect, radius: i32) {
+    draw_win11_panel_alpha(hdc, r, radius, 0.80);
+}
+
+/// Same card with an explicit body opacity (0..1). Lower = more see-through.
+pub fn draw_win11_panel_alpha(hdc: HDC, r: IRect, radius: i32, alpha: f32) {
     if r.w <= 0 || r.h <= 0 {
         return;
     }
     let rad = radius.max(0);
-    let key: CacheKey = (1, rad, r.w, r.h, 0, 0);
+    let aq = (alpha.clamp(0.0, 1.0) * 100.0).round() as i32;
+    let key: CacheKey = (1, rad, r.w, r.h, aq, PANEL_PAD);
     if let Some((src, ow, oh)) = PANEL_CACHE.with(|c| c.borrow_mut().get(key)) {
-        alpha_blend_premul(hdc, src, r.x - 2, r.y - 1, ow, oh);
+        alpha_blend_premul(hdc, src, r.x - PANEL_PAD, r.y - PANEL_PAD, ow, oh);
         return;
     }
-    let (ow, oh, px) = render_win11_panel_pixels(r.w, r.h, rad);
+    let (ow, oh, px) = render_win11_panel_pixels(r.w, r.h, rad, aq as f32 / 100.0);
     if let Some((dc, bmp, orig)) = unsafe { dc_from_premul_pixels(hdc, ow, oh, &px) } {
         let kept = PANEL_CACHE.with(|c| c.borrow_mut().insert(key, dc, bmp, orig, ow, oh, 0));
-        alpha_blend_premul(hdc, dc, r.x - 2, r.y - 1, ow, oh);
+        alpha_blend_premul(hdc, dc, r.x - PANEL_PAD, r.y - PANEL_PAD, ow, oh);
         if !kept {
             unsafe {
                 SelectObject(dc, orig);
@@ -801,9 +866,9 @@ pub fn draw_win11_panel_fast(hdc: HDC, r: IRect, radius: i32) {
     }
     let rad = radius.max(0).min(r.w / 2).min(r.h / 2);
     unsafe {
-        let shadow = CreateSolidBrush(rgb(15, 16, 20));
-        let body = CreateSolidBrush(rgb(27, 29, 36));
-        let pen = CreatePen(PS_SOLID, 1, rgb(52, 56, 66));
+        let shadow = CreateSolidBrush(rgb(14, 14, 17));
+        let body = CreateSolidBrush(rgb(38, 38, 44));
+        let pen = CreatePen(PS_SOLID, 1, rgb(78, 77, 86));
         let null_pen = GetStockObject(NULL_PEN);
         let null_brush = GetStockObject(NULL_BRUSH);
         if !shadow.is_null() && !body.is_null() && !pen.is_null() {
@@ -811,12 +876,12 @@ pub fn draw_win11_panel_fast(hdc: HDC, r: IRect, radius: i32) {
             let old_pen = SelectObject(hdc, null_pen);
             RoundRect(
                 hdc,
-                r.x - 2,
-                r.y - 1,
-                r.x + r.w + 2,
-                r.y + r.h + 3,
-                (rad + 2) * 2,
-                (rad + 2) * 2,
+                r.x - 4,
+                r.y - 2,
+                r.x + r.w + 4,
+                r.y + r.h + 5,
+                (rad + 4) * 2,
+                (rad + 4) * 2,
             );
             SelectObject(hdc, body);
             SelectObject(hdc, pen);
@@ -1142,12 +1207,12 @@ pub fn draw_cs6_button_bg(
     if r.w <= 0 || r.h <= 0 || !enabled {
         return;
     }
-    let radius = (r.h / 2).min(10).max(4);
+    let radius = (r.h / 2).min(10).max(6);
     if active {
-        fill_round_rect(hdc, r, radius, rgb(42, 50, 64));
-        stroke_round_rect(hdc, r, radius, accent, 1);
+        fill_round_rect_alpha(hdc, r, radius, accent, 0.18);
+        stroke_round_rect(hdc, r, radius, blend_rgb(accent, rgb(255, 255, 255), 0.10), 1);
     } else if hovered {
-        fill_round_rect(hdc, r, radius, CS6_RAISED_HOVER);
+        fill_round_rect_alpha(hdc, r, radius, rgb(255, 255, 255), 0.08);
     }
 }
 
@@ -1184,11 +1249,11 @@ pub fn draw_cs6_accent_button(
     hovered: bool,
     enabled: bool,
 ) {
-    let radius = (r.h / 2).min(10).max(4);
+    let radius = (r.h / 2).min(10).max(6);
     if !enabled {
-        fill_round_rect(hdc, r, radius, rgb(40, 41, 44));
+        fill_round_rect_alpha(hdc, r, radius, rgb(255, 255, 255), 0.05);
     } else {
-        let fill = if hovered { brighten(bg, 18) } else { bg };
+        let fill = if hovered { brighten(bg, 16) } else { bg };
         fill_round_rect(hdc, r, radius, fill);
     }
     draw_text(

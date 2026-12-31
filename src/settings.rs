@@ -2,6 +2,15 @@
 
 use std::path::{Path, PathBuf};
 
+/// Selectable accent colors (key, label, RGB). Default is muted mauve.
+pub const ACCENT_OPTIONS: [(&str, &str, u32); 5] = [
+    ("mauve", "Mauve", 0x00B8_9CBE),
+    ("sky", "Sky", 0x00F0_B07A),
+    ("gold", "Gold", 0x0076_ACE2),
+    ("green", "Green", 0x00A2_C88E),
+    ("rose", "Rose", 0x0094_8EEE),
+];
+
 fn settings_file() -> Option<PathBuf> {
     #[cfg(windows)]
     let dir = PathBuf::from(std::env::var_os("APPDATA")?).join("ViewItAll");
@@ -62,14 +71,26 @@ fn set_key(key: &str, value: String) {
     write_all(&path, &items);
 }
 
+fn get_bool(key: &str, default: bool) -> bool {
+    match get_key(key).as_deref() {
+        Some("yes") | Some("true") | Some("1") => true,
+        Some("no") | Some("false") | Some("0") => false,
+        _ => default,
+    }
+}
+
+fn set_bool(key: &str, on: bool) {
+    set_key(key, if on { "yes" } else { "no" }.to_string());
+}
+
 /// Whether the video should repeat when it ends.
 pub fn loop_video() -> bool {
-    get_key("loop").as_deref() == Some("yes")
+    get_bool("loop", false)
 }
 
 /// Best effort: if the file can't be written, the choice just lasts until the app closes.
 pub fn set_loop_video(on: bool) {
-    set_key("loop", if on { "yes" } else { "no" }.to_string());
+    set_bool("loop", on);
 }
 
 /// Last normal (non-fullscreen, restored) window rectangle: `(x, y, w, h)`.
@@ -100,4 +121,93 @@ pub fn set_window_maximized(on: bool) {
         "window_maximized",
         if on { "yes" } else { "no" }.to_string(),
     );
+}
+
+/// All user-adjustable preferences. Defaults match the stock Look & Feel.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Prefs {
+    /// Key from `gdi::ACCENT_OPTIONS` ("mauve", "sky", "gold", "green", "rose").
+    pub accent: String,
+    /// Translucent card opacity in percent (50..=100); 80 is the stock look.
+    pub panel_opacity: u8,
+    /// Soft accent glow in the window backdrop; off = flat dark gradient.
+    pub backdrop_glow: bool,
+    pub loop_video: bool,
+    /// Slide the top bar / dock away while a video plays in windowed mode.
+    pub autohide_controls: bool,
+    /// Loop the Trim In-Out range while the Trim panel is open.
+    pub trim_loop_preview: bool,
+    pub always_on_top: bool,
+    /// Restore the last window position / size on launch.
+    pub remember_placement: bool,
+    /// Library grid layout: true = tiles, false = details list.
+    pub library_tiles: bool,
+    /// Silent update check when ViewItAll starts.
+    pub check_updates_startup: bool,
+}
+
+impl Default for Prefs {
+    fn default() -> Self {
+        Self {
+            accent: "mauve".to_string(),
+            panel_opacity: 80,
+            backdrop_glow: true,
+            loop_video: false,
+            autohide_controls: false,
+            trim_loop_preview: false,
+            always_on_top: false,
+            remember_placement: true,
+            library_tiles: true,
+            check_updates_startup: true,
+        }
+    }
+}
+
+impl Prefs {
+    pub fn load() -> Self {
+        let d = Self::default();
+        let opacity = get_key("panel_opacity")
+            .and_then(|v| v.parse::<u32>().ok())
+            .map(|p| p.clamp(50, 100) as u8)
+            .unwrap_or(d.panel_opacity);
+        let accent = get_key("accent")
+            .filter(|k| ACCENT_OPTIONS.iter().any(|(key, _, _)| key == k))
+            .unwrap_or(d.accent);
+        Self {
+            accent,
+            panel_opacity: opacity,
+            backdrop_glow: get_bool("backdrop_glow", d.backdrop_glow),
+            loop_video: get_bool("loop", d.loop_video),
+            autohide_controls: get_bool("autohide", d.autohide_controls),
+            trim_loop_preview: get_bool("trim_loop", d.trim_loop_preview),
+            always_on_top: get_bool("always_on_top", d.always_on_top),
+            remember_placement: get_bool("remember_placement", d.remember_placement),
+            library_tiles: !get_bool("library_details", !d.library_tiles),
+            check_updates_startup: get_bool("check_updates", d.check_updates_startup),
+        }
+    }
+
+    pub fn modify(f: impl FnOnce(&mut Prefs)) {
+        let mut p = Prefs::load();
+        f(&mut p);
+        p.save();
+    }
+
+    pub fn save(&self) {
+        set_key("accent", self.accent.clone());
+        set_key("panel_opacity", self.panel_opacity.clamp(50, 100).to_string());
+        set_bool("backdrop_glow", self.backdrop_glow);
+        set_bool("loop", self.loop_video);
+        set_bool("autohide", self.autohide_controls);
+        set_bool("trim_loop", self.trim_loop_preview);
+        set_bool("always_on_top", self.always_on_top);
+        set_bool("remember_placement", self.remember_placement);
+        set_bool("library_details", !self.library_tiles);
+        set_bool("check_updates", self.check_updates_startup);
+    }
+}
+
+/// Load, edit and save preferences in one go.
+pub fn modify(f: impl FnOnce(&mut Prefs)) {
+    Prefs::modify(f);
 }

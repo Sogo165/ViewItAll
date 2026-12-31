@@ -66,7 +66,8 @@ sudo apt install ./viewitall_<version>_amd64.deb
 - **Auto-update from GitHub Releases**:
   - Checks for a new release in the background at startup (or manually via **`Help` → `Check GitHub for Updates`** on Windows).
   - When there is one, you get the changelog. Windows downloads and installs the new `.msi` for you; macOS and Linux open the download page.
-- **Modern dark UI**: rounded glass chrome, translucent top-right volume OSD, smooth hover-reveal filmstrip thumbnails, a centered Play/Pause dock with ±10 s seek buttons, and a closable `List` (playlist) and `Info` dock.
+- **Modern dark UI**: Windows 11 style rounded glass cards, muted mauve accent, a soft glowing backdrop, translucent top-right volume OSD, smooth hover-reveal filmstrip thumbnails, a centered Play/Pause dock with ±10 s seek buttons, and a closable `List` (playlist) and `Info` dock.
+- **Settings (`Ctrl+,` or `File` → `Settings…`)**: customize the look and behavior — accent color, panel opacity, ambient backdrop glow, default library layout (Tiles / Details), video loop, auto-hide controls during playback, loop trim preview, always on top, remembering window size/position, startup update checks, and Explorer video thumbnails. Everything defaults to the stock look and can be reset in one click.
 
 ---
 
@@ -93,6 +94,7 @@ sudo apt install ./viewitall_<version>_amd64.deb
 | `R` | Rotate the video 90° |
 | `F12` | PNG snapshot (lossless) |
 | `Ctrl+O` / `Ctrl+U` | Open a file / open a stream URL |
+| `Ctrl+,` | Open Settings |
 | `Ctrl+C` | Copy the photo to clipboard / copy the video path |
 | `Ctrl+T` | Always on top |
 | `Ctrl+Q` | Quit |
@@ -155,8 +157,8 @@ The macOS/Linux front-end also runs on Windows: `cargo run --features egui-ui`.
 1. Bump `version` in `Cargo.toml` (and `thumb-provider/Cargo.toml`).
 2. Commit and push a new tag:
    ```powershell
-   git commit -am "Release v0.4.3"
-   git tag v0.4.3
+   git commit -am "Release v0.4.4"
+   git tag v0.4.4
    git push origin main --tags
    ```
 3. GitHub Actions (`.github/workflows/release.yml`) builds the `.msi`, `.dmg` and `.deb` and publishes them to GitHub Releases. To try a build without releasing, run the workflow manually (*Run workflow*) and download the files from *Artifacts*.

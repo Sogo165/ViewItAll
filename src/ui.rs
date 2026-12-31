@@ -493,6 +493,7 @@ pub struct App {
     library_selected: Option<usize>,
     library_albums: Vec<String>,
     lib_fav_count: usize,
+    lib_album_counts: Vec<usize>,
     lib_resume_play: bool,
 
     // Work Area / Trim
@@ -532,13 +533,89 @@ pub struct App {
     layout: LayoutCache,
 }
 
+/// Calm Mica-like window backdrop: deep neutral vertical gradient with two
+/// faint ambient blooms (mauve top-left, cool blue top-right), painted only
+/// over the dirty region.
+fn paint_backdrop(hdc: HDC, win_w: i32, win_h: i32, dirty: IRect) {
+    let x0 = dirty.x.max(0);
+    let x1 = (dirty.x + dirty.w).min(win_w);
+    let y0 = dirty.y.max(0);
+    let y1 = (dirty.y + dirty.h).min(win_h);
+    if x1 <= x0 || y1 <= y0 || win_w <= 0 || win_h <= 0 {
+        return;
+    }
+    let bw = x1 - x0;
+    let bh = y1 - y0;
+    let top = [29.0f32, 29.0, 36.0];
+    let mid = [19.0f32, 19.0, 25.0];
+    let bot = [12.0f32, 12.0, 16.0];
+    let ac = accent();
+    let mauve = [(ac & 0xFF) as f32, ((ac >> 8) & 0xFF) as f32, ((ac >> 16) & 0xFF) as f32];
+    let cool = [104.0f32, 136.0, 192.0];
+    let glow = backdrop_glow();
+    // Bloom centres / radii in units of window height so they stay round.
+    let aspect = win_w as f32 / win_h as f32;
+    let (ax, ay, ar, aa) = (0.10 * aspect, 0.0, 0.95, if glow { 0.16 } else { 0.0 });
+    let (bx, by, br, ba) = (aspect - 0.08, 0.0, 0.80, if glow { 0.10 } else { 0.0 });
+    let inv_h = 1.0 / win_h as f32;
+    let mut xs = Vec::with_capacity(bw as usize);
+    for ix in 0..bw {
+        xs.push((x0 + ix) as f32 * inv_h);
+    }
+    let mut px = vec![0u32; (bw * bh) as usize];
+    let inv_y = 1.0 / (win_h - 1).max(1) as f32;
+    for iy in 0..bh {
+        let y = y0 + iy;
+        let t = (y as f32 * inv_y).clamp(0.0, 1.0);
+        let base = if t < 0.5 {
+            let u = t / 0.5;
+            [
+                top[0] + (mid[0] - top[0]) * u,
+                top[1] + (mid[1] - top[1]) * u,
+                top[2] + (mid[2] - top[2]) * u,
+            ]
+        } else {
+            let u = (t - 0.5) / 0.5;
+            [
+                mid[0] + (bot[0] - mid[0]) * u,
+                mid[1] + (bot[1] - mid[1]) * u,
+                mid[2] + (bot[2] - mid[2]) * u,
+            ]
+        };
+        let fy = y as f32 * inv_h;
+        let day = fy - ay;
+        let dby = fy - by;
+        let row_off = (iy * bw) as usize;
+        for ix in 0..bw {
+            let fx = xs[ix as usize];
+            let dax = fx - ax;
+            let ta = ((dax * dax + day * day).sqrt() / ar).min(1.0);
+            let fa = 1.0 - ta;
+            let wa = fa * fa * (3.0 - 2.0 * fa) * aa;
+            let dbx = fx - bx;
+            let tb = ((dbx * dbx + dby * dby).sqrt() / br).min(1.0);
+            let fb = 1.0 - tb;
+            let wb = fb * fb * (3.0 - 2.0 * fb) * ba;
+            let r = base[0] + (mauve[0] - base[0]) * wa + (cool[0] - base[0]) * wb;
+            let g = base[1] + (mauve[1] - base[1]) * wa + (cool[1] - base[1]) * wb;
+            let b = base[2] + (mauve[2] - base[2]) * wa + (cool[2] - base[2]) * wb;
+            px[row_off + ix as usize] = rgb(
+                r.clamp(0.0, 255.0) as u8,
+                g.clamp(0.0, 255.0) as u8,
+                b.clamp(0.0, 255.0) as u8,
+            );
+        }
+    }
+    blit_bgra_pixels(hdc, x0, y0, bw, bh, &px);
+}
+
 impl App {
     fn s(&self, px: i32) -> i32 {
         (px * self.dpi as i32 + 48) / 96
     }
 
     fn full_top_bar_h(&self) -> i32 {
-        self.s(46)
+        self.s(48)
     }
 
     fn full_bottom_dock_h(&self) -> i32 {
@@ -587,13 +664,17 @@ impl App {
     /// Floating glass card: exact anti-aliased cached card when the layout is
     /// settled, cheap native-GDI variant while a panel is resized every frame.
     fn draw_panel(&self, hdc: HDC, r: IRect, radius: i32) {
+        self.draw_panel_alpha(hdc, r, radius, panel_opacity());
+    }
+
+    fn draw_panel_alpha(&self, hdc: HDC, r: IRect, radius: i32, alpha: f32) {
         let fast = self.fs_anim.is_some()
             || self.film_panel_anim()
             || (self.chrome_animating() && (self.show_right_dock || self.layout.film_has));
         if fast {
             draw_win11_panel_fast(hdc, r, radius);
         } else {
-            draw_win11_panel(hdc, r, radius);
+            draw_win11_panel_alpha(hdc, r, radius, alpha);
         }
     }
 
@@ -1360,12 +1441,18 @@ impl App {
     }
 
     fn build_library_layout(&mut self, l: &mut LayoutCache, w: i32, h: i32, top_h: i32) {
-        self.library_albums = crate::library::album_names();
-        self.lib_fav_count = crate::library::load()
+        let data = crate::library::load();
+        self.library_albums = data.albums.iter().map(|a| a.name.clone()).collect();
+        self.lib_fav_count = data
             .favorites
             .iter()
             .filter(|p| Path::new(p).is_file())
             .count();
+        self.lib_album_counts = data
+            .albums
+            .iter()
+            .map(|a| a.items.iter().filter(|p| Path::new(p).is_file()).count())
+            .collect();
         let tab_missing = matches!(&self.library_tab, LibTab::Album(n) if !self.library_albums.iter().any(|a| a == n));
         if tab_missing {
             self.library_tab = LibTab::Favorites;
@@ -1433,7 +1520,7 @@ impl App {
         let exp_w = self.s(96);
         rx -= exp_w;
         l.hits.push((IRect::new(rx, by, exp_w, bh), HitId::LibExport));
-        rx -= self.s(8);
+        rx -= self.s(12);
         let det_w = self.s(64);
         rx -= det_w;
         l.hits.push((IRect::new(rx, by, det_w, bh), HitId::LibViewDetails));
@@ -1548,7 +1635,7 @@ impl App {
             return;
         }
         // Sidebar card
-        self.draw_panel(hdc, side, self.s(16));
+        self.draw_panel_alpha(hdc, side, self.s(16), (panel_opacity() + 0.08).min(1.0));
         draw_text(
             hdc,
             IRect::new(side.x + self.s(16), side.y + self.s(8), (side.w - self.s(56)).max(0), self.s(26)),
@@ -1560,7 +1647,7 @@ impl App {
         if let Some(r) = l.rect_of(HitId::LibClose) {
             let hov = self.hover_id == HitId::LibClose;
             if hov {
-                fill_round_rect(hdc, r, self.s(6), rgb(58, 42, 46));
+                fill_round_rect_alpha(hdc, r, self.s(6), rgb(255, 255, 255), 0.08);
             }
             draw_text(
                 hdc,
@@ -1576,21 +1663,10 @@ impl App {
             let active = matches!(self.library_tab, LibTab::Favorites);
             let hov = self.hover_id == HitId::LibTabFavorites;
             if active {
-                fill_round_rect(
-                    hdc,
-                    r,
-                    self.s(9),
-                    blend_rgb(rgb(32, 45, 64), AE_BLUE, 0.26),
-                );
-                stroke_round_rect(
-                    hdc,
-                    r,
-                    self.s(9),
-                    blend_rgb(rgb(70, 86, 112), AE_BLUE, 0.5),
-                    1,
-                );
+                fill_round_rect_alpha(hdc, r, self.s(9), rgb(255, 255, 255), 0.10);
+                stroke_round_rect(hdc, r, self.s(9), rgb(92, 90, 100), 1);
             } else if hov {
-                fill_round_rect(hdc, r, self.s(9), rgb(36, 39, 47));
+                fill_round_rect_alpha(hdc, r, self.s(9), rgb(255, 255, 255), 0.05);
             }
             draw_heart_icon(
                 hdc,
@@ -1632,32 +1708,21 @@ impl App {
             let active = matches!(&self.library_tab, LibTab::Album(n) if n == name);
             let hov = self.hover_id == HitId::LibTabAlbum(i);
             if active {
-                fill_round_rect(
-                    hdc,
-                    r,
-                    self.s(9),
-                    blend_rgb(rgb(32, 45, 64), AE_BLUE, 0.26),
-                );
-                stroke_round_rect(
-                    hdc,
-                    r,
-                    self.s(9),
-                    blend_rgb(rgb(70, 86, 112), AE_BLUE, 0.5),
-                    1,
-                );
+                fill_round_rect_alpha(hdc, r, self.s(9), rgb(255, 255, 255), 0.10);
+                stroke_round_rect(hdc, r, self.s(9), rgb(92, 90, 100), 1);
             } else if hov {
-                fill_round_rect(hdc, r, self.s(9), rgb(36, 39, 47));
+                fill_round_rect_alpha(hdc, r, self.s(9), rgb(255, 255, 255), 0.05);
             }
             draw_folder_icon(
                 hdc,
                 r.x + self.s(17),
                 r.cy(),
                 self.s(13),
-                if active { AE_BLUE } else { CS6_TEXT_DIM },
+                if active { accent() } else { CS6_TEXT_DIM },
             );
             draw_text(
                 hdc,
-                IRect::new(r.x + self.s(32), r.y, (r.w - self.s(42)).max(0), r.h),
+                IRect::new(r.x + self.s(32), r.y, (r.w - self.s(56)).max(0), r.h),
                 name,
                 self.fonts.ui_small,
                 if active {
@@ -1669,22 +1734,46 @@ impl App {
                 },
                 DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS,
             );
+            let album_n = self
+                .lib_album_counts
+                .get(i)
+                .copied()
+                .unwrap_or(0)
+                .to_string();
+            draw_text(
+                hdc,
+                IRect::new(r.right() - self.s(38), r.y, self.s(30), r.h),
+                &album_n,
+                self.fonts.ui_small,
+                CS6_TEXT_DIM,
+                DT_RIGHT | DT_VCENTER | DT_SINGLELINE,
+            );
         }
+        // Hairline above the footer action, then a quiet ghost button.
+        hline(
+            hdc,
+            side.x + self.s(14),
+            side.right() - self.s(14),
+            side.bottom() - self.s(46),
+            rgb(54, 54, 60),
+        );
         if let Some(r) = l.rect_of(HitId::LibNewAlbum) {
-            draw_cs6_button(
+            let hov = self.hover_id == HitId::LibNewAlbum;
+            if hov {
+                fill_round_rect_alpha(hdc, r, self.s(9), rgb(255, 255, 255), 0.08);
+            }
+            draw_text(
                 hdc,
                 r,
                 "+ New album",
                 self.fonts.ui_small,
-                false,
-                self.hover_id == HitId::LibNewAlbum,
-                true,
-                AE_BLUE,
+                if hov { CS6_TEXT_BRIGHT } else { CS6_TEXT_DIM },
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE,
             );
         }
 
         // Content card
-        self.draw_panel(hdc, content, self.s(16));
+        self.draw_panel_alpha(hdc, content, self.s(16), (panel_opacity() + 0.08).min(1.0));
         let title = self.library_title();
         let header_r = IRect::new(
             content.x + self.s(18),
@@ -1717,20 +1806,50 @@ impl App {
                 DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
             );
         }
-        for (id, label, active) in [
-            (HitId::LibViewTiles, "Tiles", self.library_tiles),
-            (HitId::LibViewDetails, "Details", !self.library_tiles),
-        ] {
-            if let Some(r) = l.rect_of(id) {
-                draw_cs6_button(
+        // Tiles | Details segmented control in one quiet container.
+        if let (Some(tiles), Some(details)) = (
+            l.rect_of(HitId::LibViewTiles),
+            l.rect_of(HitId::LibViewDetails),
+        ) {
+            let gx0 = tiles.x.min(details.x) - self.s(2);
+            let gx1 = tiles.right().max(details.right()) + self.s(2);
+            let group = IRect::new(gx0, tiles.y - self.s(2), gx1 - gx0, tiles.h + self.s(4));
+            fill_round_rect_alpha(hdc, group, self.s(10), rgb(255, 255, 255), 0.04);
+            stroke_round_rect(hdc, group, self.s(10), rgb(56, 56, 62), 1);
+            for (id, label, active) in [
+                (HitId::LibViewTiles, "Tiles", self.library_tiles),
+                (HitId::LibViewDetails, "Details", !self.library_tiles),
+            ] {
+                if let Some(r) = l.rect_of(id) {
+                    let hov = self.hover_id == id;
+                    if active {
+                        fill_round_rect_alpha(hdc, r, self.s(8), rgb(255, 255, 255), 0.12);
+                        stroke_round_rect(hdc, r, self.s(8), rgb(78, 76, 86), 1);
+                    } else if hov {
+                        fill_round_rect_alpha(hdc, r, self.s(8), rgb(255, 255, 255), 0.06);
+                    }
+                    draw_text(
+                        hdc,
+                        r,
+                        label,
+                        self.fonts.ui_small,
+                        if active {
+                            CS6_TEXT_BRIGHT
+                        } else if hov {
+                            CS6_TEXT
+                        } else {
+                            CS6_TEXT_DIM
+                        },
+                        DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+                    );
+                }
+            }
+            if let Some(exp) = l.rect_of(HitId::LibExport) {
+                draw_cs6_vsep(
                     hdc,
-                    r,
-                    label,
-                    self.fonts.ui_small,
-                    active,
-                    self.hover_id == id,
-                    true,
-                    AE_BLUE,
+                    (group.right() + exp.x) / 2,
+                    exp.cy() - self.s(9),
+                    self.s(18),
                 );
             }
         }
@@ -1744,7 +1863,7 @@ impl App {
                 false,
                 self.hover_id == HitId::LibExport && can,
                 can,
-                AE_BLUE,
+                accent(),
             );
         }
 
@@ -1772,7 +1891,7 @@ impl App {
         // Scrollbar (when the content is taller than the viewport)
         if l.lib_scroll_max > 0 {
             let track = IRect::new(content.right() - self.s(11), grid.y, self.s(4), grid.h);
-            fill_round_rect(hdc, track, self.s(2), rgb(38, 41, 48));
+            fill_round_rect_alpha(hdc, track, self.s(2), rgb(255, 255, 255), 0.06);
             let total = (grid.h + l.lib_scroll_max).max(1) as f32;
             let thumb_h = ((grid.h as f32 * grid.h as f32 / total).round() as i32)
                 .clamp(self.s(28).min(grid.h), grid.h);
@@ -1785,7 +1904,7 @@ impl App {
                 hdc,
                 IRect::new(track.x, ty, track.w, thumb_h),
                 self.s(2),
-                rgb(124, 132, 148),
+                rgb(118, 116, 128),
             );
         }
 
@@ -1809,21 +1928,23 @@ impl App {
             if self.library_tiles {
                 let thumb = IRect::new(r.x, r.y, r.w, self.s(117));
                 if selected {
-                    fill_round_rect(
+                    fill_round_rect_alpha(
                         hdc,
                         IRect::new(r.x - self.s(3), r.y - self.s(3), r.w + self.s(6), r.h + self.s(6)),
                         self.s(13),
-                        blend_rgb(rgb(28, 34, 46), AE_BLUE, 0.30),
+                        rgb(255, 255, 255),
+                        0.10,
                     );
                 } else if hov {
-                    fill_round_rect(
+                    fill_round_rect_alpha(
                         hdc,
                         IRect::new(r.x - self.s(2), r.y - self.s(2), r.w + self.s(4), r.h + self.s(4)),
                         self.s(12),
-                        rgb(34, 37, 44),
+                        rgb(255, 255, 255),
+                        0.06,
                     );
                 }
-                fill_round_rect(hdc, thumb, self.s(9), rgb(28, 30, 36));
+                fill_round_rect(hdc, thumb, self.s(9), rgb(22, 22, 27));
                 if let Some((hbmp, bw, bh)) = self.film_thumbs.get(path) {
                     draw_round_image(hdc, *hbmp, *bw, *bh, thumb, self.s(9));
                 } else {
@@ -1862,28 +1983,17 @@ impl App {
                     DT_CENTER | DT_VCENTER | DT_END_ELLIPSIS,
                 );
                 if selected {
-                    stroke_round_rect(hdc, thumb, self.s(9), AE_BLUE, self.s(2).max(2));
+                    stroke_round_rect(hdc, thumb, self.s(9), accent(), self.s(2).max(2));
                 }
             } else {
                 if selected {
-                    fill_round_rect(
-                        hdc,
-                        r,
-                        self.s(10),
-                        blend_rgb(rgb(32, 45, 64), AE_BLUE, 0.26),
-                    );
-                    stroke_round_rect(
-                        hdc,
-                        r,
-                        self.s(10),
-                        blend_rgb(rgb(70, 86, 112), AE_BLUE, 0.5),
-                        1,
-                    );
+                    fill_round_rect_alpha(hdc, r, self.s(10), rgb(255, 255, 255), 0.10);
+                    stroke_round_rect(hdc, r, self.s(10), rgb(92, 90, 100), 1);
                 } else if hov {
-                    fill_round_rect(hdc, r, self.s(10), rgb(36, 39, 47));
+                    fill_round_rect_alpha(hdc, r, self.s(10), rgb(255, 255, 255), 0.05);
                 }
                 let thumb = IRect::new(r.x + self.s(8), r.y + self.s(4), self.s(64), (r.h - self.s(8)).max(1));
-                fill_round_rect(hdc, thumb, self.s(6), rgb(28, 30, 36));
+                fill_round_rect(hdc, thumb, self.s(6), rgb(22, 22, 27));
                 if let Some((hbmp, bw, bh)) = self.film_thumbs.get(path) {
                     draw_round_image(hdc, *hbmp, *bw, *bh, thumb, self.s(6));
                 }
@@ -1948,12 +2058,14 @@ impl App {
             HitId::LibExport => self.export_current_library(),
             HitId::LibViewTiles => {
                 self.library_tiles = true;
+                crate::settings::modify(|p| p.library_tiles = true);
                 self.library_scroll = 0;
                 self.recompute_layout();
                 self.invalidate_all();
             }
             HitId::LibViewDetails => {
                 self.library_tiles = false;
+                crate::settings::modify(|p| p.library_tiles = false);
                 self.library_scroll = 0;
                 self.recompute_layout();
                 self.invalidate_all();
@@ -2036,8 +2148,8 @@ impl App {
         let Some(name) = show_text_input_modal(
             self.hwnd,
             self.hinstance,
-            "New Album",
-            "Album name:",
+            "New album",
+            "Album name",
             "",
             "Create",
         ) else {
@@ -2873,7 +2985,7 @@ impl App {
             if r_hov { rgb(64, 67, 74) } else { rgb(40, 42, 46) },
         );
         if r_hov {
-            stroke_round_rect(hdc, replay, replay.h / 2, AE_BLUE, 1);
+            stroke_round_rect(hdc, replay, replay.h / 2, accent(), 1);
         }
         draw_text(
             hdc,
@@ -2889,7 +3001,11 @@ impl App {
                 hdc,
                 nr,
                 nr.h / 2,
-                if n_hov { rgb(174, 203, 250) } else { AE_BLUE },
+                if n_hov {
+                    blend_rgb(accent(), rgb(255, 255, 255), 0.14)
+                } else {
+                    accent()
+                },
             );
             draw_text(
                 hdc,
@@ -3015,7 +3131,7 @@ impl App {
                 hdc,
                 IRect::new(bx, by, fw.max(bh), bh),
                 bh / 2,
-                AE_BLUE,
+                accent(),
             );
         }
         // 100% tick at the middle of the 0-200% bar.
@@ -3442,7 +3558,7 @@ impl App {
                             r.h + self.s(4),
                         ),
                         rad + self.s(2),
-                        blend_rgb(rgb(22, 22, 24), AE_BLUE, 0.35),
+                        blend_rgb(rgb(22, 22, 24), accent(), 0.35),
                     );
                 }
                 if let Some((hbmp, bw, bh)) = self.film_thumbs.get(path) {
@@ -3468,7 +3584,7 @@ impl App {
                             r.h + self.s(2),
                         ),
                         rad + self.s(1),
-                        AE_BLUE,
+                        accent(),
                         self.s(2),
                     );
                 } else if is_hover {
@@ -3571,9 +3687,9 @@ impl App {
         };
         let hov = self.hover_id == HitId::FsCorner;
         let active = self.fullscreen;
-        draw_cs6_button_bg(hdc, r, active, hov, true, AE_BLUE);
+        draw_cs6_button_bg(hdc, r, active, hov, true, accent());
         let col = if active {
-            AE_BLUE
+            accent()
         } else if hov {
             CS6_TEXT_BRIGHT
         } else {
@@ -3590,23 +3706,23 @@ impl App {
         let hov = self.hover_id == HitId::FilmToggle;
         let open = self.film_open;
         let bg = if open {
-            blend_rgb(rgb(26, 31, 40), AE_BLUE, 0.20)
+            blend_rgb(rgb(40, 38, 45), accent(), 0.22)
         } else if hov {
-            rgb(46, 49, 56)
+            rgb(56, 55, 63)
         } else {
-            rgb(28, 30, 34)
+            rgb(32, 32, 38)
         };
         fill_round_rect(hdc, r, self.s(9), bg);
         let border = if open {
-            blend_rgb(rgb(70, 76, 88), AE_BLUE, 0.65)
+            blend_rgb(accent(), rgb(255, 255, 255), 0.10)
         } else if hov {
-            rgb(86, 90, 100)
+            rgb(86, 86, 94)
         } else {
-            rgb(52, 55, 62)
+            rgb(58, 57, 65)
         };
         stroke_round_rect(hdc, r, self.s(9), border, 1);
         let col = if open {
-            AE_BLUE
+            accent()
         } else if hov {
             CS6_TEXT_BRIGHT
         } else {
@@ -4145,6 +4261,9 @@ impl App {
     /// Persist the last non-fullscreen window geometry (size, position and
     /// maximized state) so the next launch opens at the same size.
     fn save_window_placement(&self) {
+        if !crate::settings::Prefs::load().remember_placement {
+            return;
+        }
         unsafe {
             let mut wp: WINDOWPLACEMENT = std::mem::zeroed();
             wp.length = std::mem::size_of::<WINDOWPLACEMENT>() as u32;
@@ -4310,6 +4429,7 @@ impl App {
 
     fn toggle_always_on_top(&mut self) {
         self.always_on_top = !self.always_on_top;
+        crate::settings::modify(|p| p.always_on_top = self.always_on_top);
         unsafe {
             SetWindowPos(
                 self.hwnd,
@@ -4631,6 +4751,12 @@ impl App {
             );
         }
         l.video_rect = IRect::new(0, top_h, (w - right_w).max(0), mid_h);
+        // Photos-style full-bleed canvas in image mode: the picture runs edge
+        // to edge behind the translucent chrome so the glass bars actually
+        // show the photo through them.
+        if self.image.is_some() && !self.library_view {
+            l.video_rect = IRect::new(0, 0, w, h);
+        }
 
         // --- Photos-style prev/next navigation arrows ---
         if !self.library_view
@@ -4666,62 +4792,52 @@ impl App {
         // --- Top bar hit rects ---
         if show_chrome {
             let pad = self.s(14);
-            let btn_h = self.s(30);
+            let btn_h = self.s(32);
             // Controls move together with the sliding top bar panel.
             let btn_y = (top_h - top_full) + (top_full - btn_h) / 2;
-            let mut x = pad + self.s(78);
+            let mut x = pad + self.s(2);
 
-            let m_file = IRect::new(x, btn_y, self.s(42), btn_h);
+            let m_file = IRect::new(x, btn_y, self.s(48), btn_h);
             l.hits.push((m_file, HitId::MenuFile));
             x += m_file.w + self.s(2);
 
-            let m_vid = IRect::new(x, btn_y, self.s(48), btn_h);
+            let m_vid = IRect::new(x, btn_y, self.s(56), btn_h);
             l.hits.push((m_vid, HitId::MenuVideo));
             x += m_vid.w + self.s(2);
 
-            let m_help = IRect::new(x, btn_y, self.s(42), btn_h);
+            let m_help = IRect::new(x, btn_y, self.s(48), btn_h);
             l.hits.push((m_help, HitId::MenuHelp));
 
             // Right-aligned top bar buttons (fullscreen lives bottom-right)
             let mut rx = w - pad;
-            let info_w = self.s(46);
+            let info_w = self.s(52);
             rx -= info_w;
             l.hits
                 .push((IRect::new(rx, btn_y, info_w, btn_h), HitId::InfoBtn));
-            rx -= self.s(4);
+            rx -= self.s(6);
 
-            let list_w = if self.playlist.len() > 1 {
-                self.s(58)
-            } else {
-                self.s(44)
-            };
+            let list_w = self.s(66);
             rx -= list_w;
             l.hits
                 .push((IRect::new(rx, btn_y, list_w, btn_h), HitId::ListBtn));
-            rx -= self.s(4);
+            rx -= self.s(10);
 
             // Photo actions + Library (Photos-style), left of List / Info.
-            let more_w = self.s(32);
-            rx -= more_w;
-            l.hits
-                .push((IRect::new(rx, btn_y, more_w, btn_h), HitId::MoreBtn));
-            rx -= self.s(2);
-            let copy_w = self.s(32);
-            rx -= copy_w;
-            l.hits
-                .push((IRect::new(rx, btn_y, copy_w, btn_h), HitId::CopyBtn));
-            rx -= self.s(2);
-            let plus_w = self.s(32);
-            rx -= plus_w;
-            l.hits
-                .push((IRect::new(rx, btn_y, plus_w, btn_h), HitId::AlbumAddBtn));
-            rx -= self.s(2);
-            let fav_w = self.s(32);
-            rx -= fav_w;
-            l.hits
-                .push((IRect::new(rx, btn_y, fav_w, btn_h), HitId::FavBtn));
-            rx -= self.s(4);
-            let lib_w = self.s(66);
+            for (id, wpx) in [
+                (HitId::MoreBtn, 36),
+                (HitId::CopyBtn, 36),
+                (HitId::AlbumAddBtn, 36),
+                (HitId::FavBtn, 36),
+            ] {
+                let bw = self.s(wpx);
+                rx -= bw;
+                l.hits.push((IRect::new(rx, btn_y, bw, btn_h), id));
+                rx -= self.s(2);
+            }
+            rx += self.s(2);
+            rx -= self.s(8);
+
+            let lib_w = self.s(74);
             rx -= lib_w;
             l.hits
                 .push((IRect::new(rx, btn_y, lib_w, btn_h), HitId::LibraryBtn));
@@ -4932,7 +5048,7 @@ impl App {
 
                 l.hits
                     .push((IRect::new(tx, ty, pill_w, row_h), HitId::TrimOutJump));
-                tx += pill_w + self.s(92); // leaves room for duration + gap
+                tx += pill_w + self.s(98); // leaves room for duration + gap
 
                 // Optional group collapses on narrow windows so the primary
                 // export button never overlaps the trim controls.
@@ -5196,8 +5312,8 @@ impl App {
             a.w > 0 && a.h > 0 && a.x < b.right() && a.right() > b.x && a.y < b.bottom() && a.bottom() > b.y
         };
 
-        // App backdrop behind the floating rounded cards / gaps.
-        fill_rect(hdc, IRect::new(0, 0, l.win_w, l.win_h), CS6_COMP_BG);
+        // Soft Mica-like backdrop behind the floating cards / gaps.
+        paint_backdrop(hdc, l.win_w, l.win_h, dirty);
 
         // Library view (Favorites + albums) replaces the media surface.
         if self.library_view {
@@ -5286,27 +5402,13 @@ impl App {
 
         let panel = IRect::new(
             bar.x + self.s(8),
-            bar.y + self.s(5),
+            bar.y + self.s(6),
             (bar.w - self.s(16)).max(0),
-            (bar.h - self.s(10)).max(0),
+            (bar.h - self.s(12)).max(0),
         );
-        self.draw_panel(hdc, panel, self.s(14));
+        self.draw_panel(hdc, panel, self.s(12));
 
-        // Brand
-        let pad = self.s(14);
-        let dot = self.s(9);
-        fill_circle(hdc, pad + dot / 2, bar.cy(), dot / 2, AE_BLUE);
-        let brand_r = IRect::new(pad + self.s(17), bar.y, self.s(58), bar.h);
-        draw_text(
-            hdc,
-            brand_r,
-            "ViewItAll",
-            self.fonts.ui_bold,
-            CS6_TEXT,
-            DT_LEFT | DT_VCENTER | DT_SINGLELINE,
-        );
-
-        // Subtle flat menus
+        // Subtle flat menus (left)
         for (id, label) in [
             (HitId::MenuFile, "File"),
             (HitId::MenuVideo, "Video"),
@@ -5315,22 +5417,23 @@ impl App {
             if let Some(r) = l.rect_of(id) {
                 let hov = self.hover_id == id;
                 if hov {
-                    fill_round_rect(hdc, r, self.s(8), CS6_RAISED_HOVER);
+                    fill_round_rect_alpha(hdc, r, self.s(8), rgb(255, 255, 255), 0.08);
                 }
                 draw_text(
                     hdc,
                     r,
                     label,
                     self.fonts.ui,
-                    if hov { CS6_TEXT_BRIGHT } else { CS6_TEXT_DIM },
+                    if hov { CS6_TEXT_BRIGHT } else { CS6_TEXT },
                     DT_CENTER | DT_VCENTER | DT_SINGLELINE,
                 );
             }
         }
 
-        // File name centered in the header (like Photos' title)
+        // File name centered in the header (like Photos' title). In Library
+        // view the page has its own heading, so don't repeat it here.
         let title = if self.library_view {
-            "Library".to_string()
+            String::new()
         } else {
             self.current_path()
                 .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
@@ -5347,7 +5450,7 @@ impl App {
                 .map(|r| r.x - self.s(16))
                 .unwrap_or(bar.right() - self.s(160))
         };
-        if right_bound > left_bound + self.s(40) {
+        if !title.is_empty() && right_bound > left_bound + self.s(40) {
             let title_r = IRect::new(left_bound, bar.y, right_bound - left_bound, bar.h);
             draw_text(
                 hdc,
@@ -5357,6 +5460,14 @@ impl App {
                 CS6_TEXT,
                 DT_CENTER | DT_VCENTER | DT_END_ELLIPSIS | DT_SINGLELINE,
             );
+        }
+
+        // Hairline separators between the top-bar command groups.
+        if let (Some(lib), Some(fav)) = (l.rect_of(HitId::LibraryBtn), l.rect_of(HitId::FavBtn)) {
+            draw_cs6_vsep(hdc, (lib.right() + fav.x) / 2, fav.cy() - self.s(9), self.s(18));
+        }
+        if let (Some(more), Some(list)) = (l.rect_of(HitId::MoreBtn), l.rect_of(HitId::ListBtn)) {
+            draw_cs6_vsep(hdc, (more.right() + list.x) / 2, list.cy() - self.s(9), self.s(18));
         }
 
         // Right-aligned buttons
@@ -5405,7 +5516,7 @@ impl App {
                 active,
                 self.hover_id == HitId::ListBtn,
                 true,
-                AE_BLUE,
+                accent(),
             );
         }
 
@@ -5419,7 +5530,7 @@ impl App {
                 active,
                 self.hover_id == HitId::InfoBtn,
                 true,
-                AE_BLUE,
+                accent(),
             );
         }
 
@@ -5432,7 +5543,7 @@ impl App {
                 self.library_view,
                 self.hover_id == HitId::LibraryBtn,
                 true,
-                AE_BLUE,
+                accent(),
             );
         }
 
@@ -5453,7 +5564,7 @@ impl App {
         }
         if let Some(r) = l.rect_of(HitId::AlbumAddBtn) {
             let hov = self.hover_id == HitId::AlbumAddBtn;
-            draw_cs6_button_bg(hdc, r, false, hov, true, AE_BLUE);
+            draw_cs6_button_bg(hdc, r, false, hov, true, accent());
             draw_plus_icon(
                 hdc,
                 r.cx(),
@@ -5464,7 +5575,7 @@ impl App {
         }
         if let Some(r) = l.rect_of(HitId::CopyBtn) {
             let hov = self.hover_id == HitId::CopyBtn;
-            draw_cs6_button_bg(hdc, r, false, hov, true, AE_BLUE);
+            draw_cs6_button_bg(hdc, r, false, hov, true, accent());
             draw_copy_icon(
                 hdc,
                 r.cx(),
@@ -5475,7 +5586,7 @@ impl App {
         }
         if let Some(r) = l.rect_of(HitId::MoreBtn) {
             let hov = self.hover_id == HitId::MoreBtn;
-            draw_cs6_button_bg(hdc, r, false, hov, true, AE_BLUE);
+            draw_cs6_button_bg(hdc, r, false, hov, true, accent());
             draw_dots_icon(
                 hdc,
                 r.cx(),
@@ -5498,7 +5609,7 @@ impl App {
             rd.x + self.s(10),
             rd.right() - self.s(10),
             rd.y + tab_h,
-            rgb(46, 50, 60),
+            rgb(54, 54, 60),
         );
 
         for (id, title, active) in [
@@ -5516,11 +5627,12 @@ impl App {
             if let Some(r) = l.rect_of(id) {
                 let hov = self.hover_id == id;
                 if active {
-                    fill_round_rect(
+                    fill_round_rect_alpha(
                         hdc,
                         IRect::new(r.x, r.y + self.s(5), r.w, (r.h - self.s(5)).max(0)),
                         self.s(8),
-                        rgb(40, 46, 60),
+                        rgb(255, 255, 255),
+                        0.10,
                     );
                     fill_round_rect(
                         hdc,
@@ -5531,14 +5643,15 @@ impl App {
                             self.s(2),
                         ),
                         1,
-                        AE_BLUE,
+                        accent(),
                     );
                 } else if hov {
-                    fill_round_rect(
+                    fill_round_rect_alpha(
                         hdc,
                         IRect::new(r.x, r.y + self.s(5), r.w, (r.h - self.s(5)).max(0)),
                         self.s(8),
-                        rgb(36, 39, 47),
+                        rgb(255, 255, 255),
+                        0.05,
                     );
                 }
                 draw_text(
@@ -5561,11 +5674,12 @@ impl App {
         if let Some(r) = l.rect_of(HitId::CloseDock) {
             let hov = self.hover_id == HitId::CloseDock;
             if hov {
-                fill_round_rect(
+                fill_round_rect_alpha(
                     hdc,
                     IRect::new(r.x, r.y + self.s(2), r.w, (r.h - self.s(4)).max(0)),
                     self.s(6),
-                    rgb(58, 42, 46),
+                    rgb(255, 255, 255),
+                    0.08,
                 );
             }
             draw_text(
@@ -5589,7 +5703,7 @@ impl App {
                         false,
                         self.hover_id == HitId::ListAdd,
                         true,
-                        AE_BLUE,
+                        accent(),
                     );
                 }
                 if let Some(r) = l.rect_of(HitId::ListClear) {
@@ -5617,13 +5731,13 @@ impl App {
                         self.auto_advance,
                         self.hover_id == HitId::ListAutoNext,
                         true,
-                        AE_BLUE,
+                        accent(),
                     );
                 }
 
                 let area = l.list_area;
-                fill_round_rect(hdc, area, self.s(10), rgb(16, 18, 22));
-                stroke_round_rect(hdc, area, self.s(10), rgb(46, 50, 60), 1);
+                fill_round_rect_alpha(hdc, area, self.s(10), rgb(0, 0, 0), 0.22);
+                stroke_round_rect(hdc, area, self.s(10), rgb(54, 54, 60), 1);
 
                 if self.playlist.is_empty() {
                     draw_text(
@@ -5658,22 +5772,17 @@ impl App {
                             }
                             let active = self.playlist_index == Some(idx);
                             let hov = self.hover_id == HitId::ListRow(idx);
-                            let bg = if active {
-                                blend_rgb(rgb(32, 45, 64), AE_BLUE, 0.26)
-                            } else if hov {
-                                rgb(40, 44, 52)
-                            } else if idx % 2 == 0 {
-                                rgb(19, 21, 26)
-                            } else {
-                                rgb(23, 25, 31)
-                            };
                             let row_r = IRect::new(
                                 area.x + self.s(4),
                                 ry + self.s(1),
                                 (area.w - self.s(8)).max(0),
                                 (row_h - self.s(2)).max(1),
                             );
-                            fill_round_rect(hdc, row_r, self.s(6), bg);
+                            if active {
+                                fill_round_rect_alpha(hdc, row_r, self.s(6), accent(), 0.20);
+                            } else if hov {
+                                fill_round_rect_alpha(hdc, row_r, self.s(6), rgb(255, 255, 255), 0.06);
+                            }
                             let name = path
                                 .file_name()
                                 .map(|n| n.to_string_lossy().into_owned())
@@ -5763,35 +5872,37 @@ impl App {
             (bd.w - self.s(20)).max(0),
             (bd.h - self.s(4)).max(0),
         );
-        self.draw_panel(hdc, panel, self.s(18));
+        self.draw_panel(hdc, panel, self.s(16));
         if self.show_trim && st.is_loaded {
-            // Warm accent wash + bold gold outline so Trim mode is unmistakable.
-            fill_round_rect_alpha(hdc, panel, self.s(18), AE_GOLD, 0.08);
+            // Hairline warm accent outline: Trim mode is unmistakable without
+            // shouting over the rest of the dock.
             stroke_round_rect(
                 hdc,
                 panel,
-                self.s(18),
-                blend_rgb(AE_GOLD, rgb(255, 255, 255), 0.12),
-                self.s(2).max(2),
+                self.s(16),
+                blend_rgb(AE_GOLD, rgb(255, 255, 255), 0.10),
+                1,
             );
         }
 
         // 1. Slim progress bar
         self.paint_timeline(hdc);
 
-        // 2. Floating control pill
+        // 2. Controls sit directly on the card, separated by a hairline.
         let pill = l.transport_pill;
         if pill.w > 0 && pill.h > 0 {
-            fill_round_rect(hdc, pill, pill.h / 2, rgb(36, 39, 48));
-            stroke_round_rect(hdc, pill, pill.h / 2, rgb(68, 74, 90), 1);
-            if pill.w > self.s(16) {
-                fill_round_rect(
-                    hdc,
-                    IRect::new(pill.x + pill.h / 2, pill.y + 1, pill.w - pill.h, 1),
-                    0,
-                    rgb(58, 63, 76),
-                );
-            }
+            fill_round_rect_alpha(
+                hdc,
+                IRect::new(
+                    panel.x + self.s(18),
+                    pill.y - self.s(4),
+                    (panel.w - self.s(36)).max(0),
+                    1,
+                ),
+                0,
+                rgb(255, 255, 255),
+                0.08,
+            );
         }
 
         let loaded = st.is_loaded;
@@ -5803,18 +5914,18 @@ impl App {
                 let hov = self.hover_id == id && loaded;
                 let rad = r.w / 2;
                 let rim = if !loaded {
-                    rgb(52, 54, 60)
+                    rgb(54, 54, 60)
                 } else if hov {
-                    blend_rgb(AE_BLUE, rgb(255, 255, 255), 0.10)
+                    blend_rgb(accent(), rgb(255, 255, 255), 0.25)
                 } else {
-                    rgb(76, 82, 98)
+                    rgb(86, 86, 94)
                 };
                 let inner = if !loaded {
-                    rgb(36, 38, 44)
+                    rgb(38, 38, 44)
                 } else if hov {
-                    rgb(58, 66, 86)
+                    blend_rgb(rgb(54, 54, 60), accent(), 0.22)
                 } else {
-                    rgb(42, 46, 58)
+                    rgb(48, 48, 54)
                 };
                 fill_circle(hdc, r.cx(), r.cy(), rad, rim);
                 fill_circle(hdc, r.cx(), r.cy(), (rad - self.s(1)).max(1), inner);
@@ -5843,11 +5954,11 @@ impl App {
             let hov = self.hover_id == HitId::PlayPause && loaded;
             let rad = r.w / 2;
             let fill = if !loaded {
-                rgb(44, 46, 50)
+                rgb(46, 46, 52)
             } else if hov {
-                rgb(174, 203, 250)
+                blend_rgb(accent(), rgb(255, 255, 255), 0.14)
             } else {
-                AE_BLUE
+                accent()
             };
             fill_circle(hdc, r.cx(), r.cy(), rad, fill);
             let icon = if is_playing { VecIcon::Pause } else { VecIcon::Play };
@@ -5912,7 +6023,7 @@ impl App {
         if vr.w > 0 {
             let th = self.s(4);
             let track = IRect::new(vr.x + self.s(2), vr.cy() - th / 2, vr.w - self.s(4), th);
-            fill_round_rect(hdc, track, th / 2, rgb(62, 64, 68));
+            fill_round_rect(hdc, track, th / 2, rgb(70, 70, 78));
             let vfrac = (st.volume / 200.0).clamp(0.0, 1.0);
             let fw = (track.w as f64 * vfrac).round() as i32;
             if fw > 0 {
@@ -5920,7 +6031,7 @@ impl App {
                     hdc,
                     IRect::new(track.x, track.y, fw.max(th), track.h),
                     th / 2,
-                    if st.muted { CS6_TEXT_DIM } else { AE_BLUE },
+                    if st.muted { CS6_TEXT_DIM } else { accent() },
                 );
             }
             // 100% reference mark (track spans 0-200%).
@@ -5952,7 +6063,7 @@ impl App {
                 &format_speed(st.speed),
                 self.fonts.ui_small,
                 if active {
-                    AE_BLUE
+                    accent()
                 } else if hov {
                     CS6_TEXT_BRIGHT
                 } else {
@@ -5989,7 +6100,7 @@ impl App {
                 fill_round_rect(hdc, r, self.s(8), CS6_RAISED_HOVER);
             }
             let col = if sub_on {
-                AE_BLUE
+                accent()
             } else if hov {
                 CS6_TEXT_BRIGHT
             } else {
@@ -6052,7 +6163,7 @@ impl App {
                 (l.tl_inner_right - l.tl_inner_left).max(1),
                 th,
             );
-            fill_round_rect(hdc, empty, th / 2, rgb(52, 54, 58));
+            fill_round_rect(hdc, empty, th / 2, rgb(60, 60, 68));
             return;
         }
 
@@ -6069,8 +6180,8 @@ impl App {
                     (l.tl_inner_right - l.tl_inner_left).max(1),
                     self.s(8),
                 );
-                fill_round_rect(hdc, lane, self.s(4), rgb(64, 52, 30));
-                stroke_round_rect(hdc, lane, self.s(4), rgb(120, 96, 48), 1);
+                fill_round_rect(hdc, lane, self.s(4), rgb(66, 54, 38));
+                stroke_round_rect(hdc, lane, self.s(4), rgb(122, 102, 64), 1);
                 let ws = time_to_x(self.trim_start).max(lane.x);
                 let we = time_to_x(self.trim_end)
                     .min(lane.right())
@@ -6108,8 +6219,8 @@ impl App {
             None
         };
         let (prog_start, prog_end) = trim_span.unwrap_or((l.tl_inner_left, l.tl_inner_right));
-        let in_track_col = rgb(92, 96, 106);
-        let base_track_col = rgb(60, 62, 66);
+        let in_track_col = rgb(100, 96, 108);
+        let base_track_col = rgb(66, 66, 74);
         if let Some((ws, we)) = trim_span {
             // Dimmed base for the excluded ends, brighter running track inside.
             fill_round_rect(hdc, track, th / 2, rgb(38, 40, 44));
@@ -6162,7 +6273,7 @@ impl App {
                 hdc,
                 IRect::new(prog_start, track.y, played_w.max(min_w), track.h),
                 th / 2,
-                AE_BLUE,
+                accent(),
             );
         }
 
@@ -6176,7 +6287,7 @@ impl App {
                     | DragMode::WorkAreaSlide { .. }
             );
         if active {
-            fill_circle(hdc, cti_x, track_y, self.s(7), AE_BLUE);
+            fill_circle(hdc, cti_x, track_y, self.s(7), accent());
             fill_circle(hdc, cti_x, track_y, self.s(4), CS6_TEXT_BRIGHT);
         } else {
             fill_circle(hdc, cti_x, track_y, self.s(6), CS6_TEXT_BRIGHT);
@@ -6199,7 +6310,7 @@ impl App {
             );
             let pr = IRect::new(px, l.ruler.y + self.s(1), tw, thh);
             fill_round_rect(hdc, pr, thh / 2, rgb(34, 35, 38));
-            stroke_round_rect(hdc, pr, thh / 2, AE_BLUE, 1);
+            stroke_round_rect(hdc, pr, thh / 2, accent(), 1);
             draw_text(
                 hdc,
                 pr,
@@ -6220,24 +6331,16 @@ impl App {
         let strip_y = l.bottom_dock.y + self.s(98);
         let strip = IRect::new(l.bottom_dock.x + pad_x, strip_y, (l.win_w - pad_x * 2).max(40), strip_h);
 
-        // Warm gold-tinted glass card so Trim controls stand out from the dock.
-        fill_round_rect_vgrad(hdc, strip, self.s(12), rgb(62, 50, 28), rgb(34, 27, 17));
+        // Quiet warm-tinted glass card so Trim controls stand out from the dock
+        // without breaking the flat translucent Windows 11 look.
+        fill_round_rect_alpha(hdc, strip, self.s(12), AE_GOLD, 0.07);
         stroke_round_rect(
             hdc,
             strip,
             self.s(12),
-            blend_rgb(AE_GOLD, rgb(90, 72, 40), 0.35),
+            blend_rgb(rgb(64, 60, 56), AE_GOLD, 0.42),
             1,
         );
-        if strip.w > self.s(24) {
-            fill_round_rect_alpha(
-                hdc,
-                IRect::new(strip.x + self.s(12), strip.y + 1, strip.w - self.s(24), 1),
-                0,
-                rgb(255, 228, 168),
-                0.55,
-            );
-        }
 
         let draw_key_btn = |r: IRect, label: &str, key: &str, hovered: bool| {
             draw_cs6_button_bg(hdc, r, true, hovered, true, AE_GOLD);
@@ -6255,8 +6358,8 @@ impl App {
                 DT_LEFT | DT_VCENTER | DT_SINGLELINE,
             );
             let kr = IRect::new(x + lw + gap, r.cy() - kw / 2, kw, kw);
-            fill_round_rect(hdc, kr, self.s(4), rgb(28, 23, 15));
-            stroke_round_rect(hdc, kr, self.s(4), rgb(122, 98, 52), 1);
+            fill_round_rect_alpha(hdc, kr, self.s(4), rgb(0, 0, 0), 0.35);
+            stroke_round_rect(hdc, kr, self.s(4), rgb(110, 92, 60), 1);
             draw_text(
                 hdc,
                 kr,
@@ -6270,7 +6373,7 @@ impl App {
             draw_key_btn(r, "In", "I", self.hover_id == HitId::TrimIn);
         }
         if let Some(r) = l.rect_of(HitId::TrimInJump) {
-            fill_round_rect(hdc, r, self.s(8), rgb(28, 23, 15));
+            fill_round_rect_alpha(hdc, r, self.s(8), rgb(0, 0, 0), 0.28);
             stroke_round_rect(
                 hdc,
                 r,
@@ -6278,7 +6381,7 @@ impl App {
                 if self.hover_id == HitId::TrimInJump {
                     AE_GOLD
                 } else {
-                    rgb(104, 84, 46)
+                    rgb(92, 80, 62)
                 },
                 1,
             );
@@ -6295,7 +6398,7 @@ impl App {
             draw_key_btn(r, "Out", "O", self.hover_id == HitId::TrimOut);
         }
         if let Some(r) = l.rect_of(HitId::TrimOutJump) {
-            fill_round_rect(hdc, r, self.s(8), rgb(28, 23, 15));
+            fill_round_rect_alpha(hdc, r, self.s(8), rgb(0, 0, 0), 0.28);
             stroke_round_rect(
                 hdc,
                 r,
@@ -6303,7 +6406,7 @@ impl App {
                 if self.hover_id == HitId::TrimOutJump {
                     AE_GOLD
                 } else {
-                    rgb(104, 84, 46)
+                    rgb(92, 80, 62)
                 },
                 1,
             );
@@ -6319,10 +6422,10 @@ impl App {
             let clip_dur = (self.trim_end - self.trim_start).max(0.0);
             draw_text(
                 hdc,
-                IRect::new(r.right() + self.s(6), r.y, self.s(86), r.h),
+                IRect::new(r.right() + self.s(6), r.y, self.s(92), r.h),
                 &format!("Dur {}", format_time_short_ms(clip_dur)),
-                self.fonts.mono,
-                rgb(214, 190, 140),
+                self.fonts.ui_small,
+                rgb(198, 180, 152),
                 DT_LEFT | DT_VCENTER | DT_SINGLELINE,
             );
         }
@@ -6450,11 +6553,16 @@ impl App {
                 } => {
                     let bar_w = (strip.w - self.s(66)).max(40);
                     let br = IRect::new(sx, sy, bar_w, sh);
-                    fill_rect(hdc, br, CS6_WELL);
-                    stroke_rect(hdc, br, CS6_BEVEL_LO);
+                    fill_round_rect_alpha(hdc, br, self.s(6), rgb(0, 0, 0), 0.28);
+                    stroke_round_rect(hdc, br, self.s(6), rgb(92, 80, 62), 1);
                     let fw = ((bar_w - 2) as f32 * progress.clamp(0.0, 1.0)).round() as i32;
                     if fw > 0 {
-                        fill_rect(hdc, IRect::new(br.x + 1, br.y + 1, fw, br.h - 2), AE_GOLD);
+                        fill_round_rect(
+                            hdc,
+                            IRect::new(br.x + 1, br.y + 1, fw.max(self.s(4)), br.h - 2),
+                            self.s(5),
+                            AE_GOLD,
+                        );
                     }
                     let txt = if speed.is_empty() {
                         format!("{:.0}% ({:.1}s)", progress * 100.0, elapsed_secs)
@@ -6523,7 +6631,7 @@ impl App {
                             false,
                             self.hover_id == HitId::TrimPlayOut,
                             true,
-                            AE_BLUE,
+                            accent(),
                         );
                     }
                     if let Some(r) = l.rect_of(HitId::TrimOpenFolder) {
@@ -6535,7 +6643,7 @@ impl App {
                             false,
                             self.hover_id == HitId::TrimOpenFolder,
                             true,
-                            AE_BLUE,
+                            accent(),
                         );
                     }
                     if let Some(r) = l.rect_of(HitId::TrimDismiss) {
@@ -6591,7 +6699,7 @@ impl App {
                             false,
                             self.hover_id == HitId::TrimDismiss,
                             true,
-                            AE_BLUE,
+                            accent(),
                         );
                     }
                 }
@@ -6684,6 +6792,8 @@ impl App {
                 (5, "Snapshot PNG\tShift+S", loaded, false),
                 (0, "", true, false),
                 (6, "Open file location", has_path, false),
+                (0, "", true, false),
+                (9, "Settings…\tCtrl+,", true, false),
                 (7, "Exit\tCtrl+Q", true, false),
             ],
         );
@@ -6702,8 +6812,50 @@ impl App {
                 PostMessageW(self.hwnd, WM_CLOSE, 0, 0);
             },
             8 => self.save_image(),
+            9 => self.open_settings_dialog(),
             _ => {}
         }
+    }
+
+    fn open_settings_dialog(&mut self) {
+        show_settings_modal(self.hwnd, self.hinstance);
+        self.apply_prefs_from_settings();
+    }
+
+    /// Re-read preferences after the Settings dialog closed and apply the
+    /// ones that live on the main window (appearance globals are already set).
+    fn apply_prefs_from_settings(&mut self) {
+        let prefs = crate::settings::Prefs::load();
+        crate::gdi::apply_appearance(&prefs);
+        if self.always_on_top != prefs.always_on_top {
+            self.always_on_top = prefs.always_on_top;
+            unsafe {
+                SetWindowPos(
+                    self.hwnd,
+                    if self.always_on_top {
+                        HWND_TOPMOST
+                    } else {
+                        HWND_NOTOPMOST
+                    },
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+            }
+        }
+        self.autohide_in_window = prefs.autohide_controls;
+        if self.loop_video != prefs.loop_video {
+            self.loop_video = prefs.loop_video;
+        }
+        self.sync_loop();
+        self.library_tiles = prefs.library_tiles;
+        self.chrome_visible = true;
+        self.recompute_layout();
+        self.update_video_hwnd_bounds();
+        self.sync_timer();
+        self.invalidate_all();
     }
 
     /// The video repeats unless the Trim panel is in charge of playback.
@@ -6761,6 +6913,7 @@ impl App {
             }
             3 => {
                 self.autohide_in_window = !self.autohide_in_window;
+                crate::settings::modify(|p| p.autohide_controls = self.autohide_in_window);
                 self.chrome_visible = true;
                 self.sync_timer();
                 self.ensure_anim_timer();
@@ -6818,7 +6971,7 @@ impl App {
         );
         match cmd {
             1 => {
-                let text = "Space: Play / Pause\nF / F11: Fullscreen (Esc leaves)\nLeft / Right: Prev / Next photo or video   Right Ctrl + Left / Right: Seek 10s\nShift+Left / Right: 3s   Alt: 10s   Ctrl: 60s   Ctrl+Alt: 5 min seek\n(seek buttons ±10s sit beside Play/Pause)\n, / . or PgUp / PgDn or E: Prev / Next Frame (Shift+E = previous)\nN / P: Next / Previous video\nCtrl+L: Playlist   Tab: Info\nT: Trim panel   I / O: Set Trim In / Out   L: Loop (Trim: In-Out range)\nCtrl+E: Save Trim\nUp / Down or Ctrl+Up / Ctrl+Down: Volume (M = Mute)\nMouse wheel: Volume   Ctrl + wheel: Subtitle size\n+ / - or ] / [: Speed up / down   = or Backspace: Normal speed\nV: Cycle subtitle track   Alt+V: Reverse   Shift+V or S: Subtitles on/off\nB: Cycle audio track (Shift/Alt = reverse)\nG / H: Subtitle delay -/+ 0.05s (Z / X also work)\nJ / K: Audio delay -/+ 0.05s\nCtrl++ / Ctrl+-: Bigger / smaller subtitles   Ctrl+0: Reset size\nAlt+Up / Alt+Down: Subtitles higher / lower\nCtrl+Shift+K: Reset audio & subtitle delay\nF12 or Shift+S: PNG Snapshot   R: Rotate 90 deg   H/V: Flip (auto-saved)\nTop bar: Library / heart / + album / Copy / ... (Set as Desktop Background)\nCtrl+C: Copy photo to clipboard (video: file path)\nCtrl+O / Ctrl+U / Ctrl+T / Ctrl+Q: Open file / URL / Always on Top / Quit\n\nImages: Left / Right = previous / next, C = crop (Enter = apply),\nR = rotate, H / V = flip, 0 / 1 = fit / 100%, Ctrl+Z = undo, Ctrl+S = save";
+                let text = "Space: Play / Pause\nF / F11: Fullscreen (Esc leaves)\nLeft / Right: Prev / Next photo or video   Right Ctrl + Left / Right: Seek 10s\nShift+Left / Right: 3s   Alt: 10s   Ctrl: 60s   Ctrl+Alt: 5 min seek\n(seek buttons ±10s sit beside Play/Pause)\n, / . or PgUp / PgDn or E: Prev / Next Frame (Shift+E = previous)\nN / P: Next / Previous video\nCtrl+L: Playlist   Tab: Info\nT: Trim panel   I / O: Set Trim In / Out   L: Loop (Trim: In-Out range)\nCtrl+E: Save Trim\nUp / Down or Ctrl+Up / Ctrl+Down: Volume (M = Mute)\nMouse wheel: Volume   Ctrl + wheel: Subtitle size\n+ / - or ] / [: Speed up / down   = or Backspace: Normal speed\nV: Cycle subtitle track   Alt+V: Reverse   Shift+V or S: Subtitles on/off\nB: Cycle audio track (Shift/Alt = reverse)\nG / H: Subtitle delay -/+ 0.05s (Z / X also work)\nJ / K: Audio delay -/+ 0.05s\nCtrl++ / Ctrl+-: Bigger / smaller subtitles   Ctrl+0: Reset size\nAlt+Up / Alt+Down: Subtitles higher / lower\nCtrl+Shift+K: Reset audio & subtitle delay\nF12 or Shift+S: PNG Snapshot   R: Rotate 90 deg   H/V: Flip (auto-saved)\nTop bar: Library / heart / + album / Copy / ... (Set as Desktop Background)\nCtrl+C: Copy photo to clipboard (video: file path)\nCtrl+O / Ctrl+U / Ctrl+T / Ctrl+Q: Open file / URL / Always on Top / Quit\nCtrl+, : Settings (accent color, panel opacity, backdrop, library layout, ...)\n\nImages: Left / Right = previous / next, C = crop (Enter = apply),\nR = rotate, H / V = flip, 0 / 1 = fit / 100%, Ctrl+Z = undo, Ctrl+S = save";
                 let wt = to_wide(text);
                 let wc = to_wide("Keyboard Shortcuts — ViewItAll");
                 unsafe {
@@ -7267,9 +7420,16 @@ impl App {
             HitId::SubMenu => self.open_sub_menu(),
             HitId::TrimToggle => {
                 if self.state().is_loaded {
+                    let was_open = self.show_trim;
                     self.show_trim = !self.show_trim;
-                    // The range preview belongs to the Trim panel
-                    self.trim_loop_preview &= self.show_trim;
+                    // The range preview belongs to the Trim panel; remember its
+                    // last state / preference when the panel opens.
+                    if self.show_trim {
+                        self.trim_loop_preview =
+                            !was_open && crate::settings::Prefs::load().trim_loop_preview;
+                    } else {
+                        self.trim_loop_preview = false;
+                    }
                     self.recompute_layout();
                     self.update_video_hwnd_bounds();
                     self.invalidate_all();
@@ -7310,6 +7470,7 @@ impl App {
             }
             HitId::TrimLoop => {
                 self.trim_loop_preview = !self.trim_loop_preview;
+                crate::settings::modify(|p| p.trim_loop_preview = self.trim_loop_preview);
                 if self.trim_loop_preview {
                     let s = self.trim_start;
                     if let Some(p) = self.player.as_mut() {
@@ -7323,6 +7484,7 @@ impl App {
                 self.trim_start = 0.0;
                 self.trim_end = self.state().duration;
                 self.trim_loop_preview = false;
+                crate::settings::modify(|p| p.trim_loop_preview = false);
                 self.invalidate_rect(self.layout.bottom_dock);
             }
             HitId::TrimModeMenu => self.open_trim_mode_menu(),
@@ -7861,6 +8023,12 @@ impl App {
         let shift = unsafe { (GetKeyState(VK_SHIFT as i32) as u16 & 0x8000) != 0 };
         let alt = unsafe { (GetKeyState(VK_MENU as i32) as u16 & 0x8000) != 0 };
 
+        // Ctrl+,: open Settings from any view (including Library).
+        if ctrl && vk == 0xBC {
+            self.open_settings_dialog();
+            return;
+        }
+
         if self.library_view {
             if ctrl && vk == 0x43 {
                 self.copy_media_to_clipboard();
@@ -7941,6 +8109,11 @@ impl App {
                 0x4B if shift => {
                     // Ctrl+Shift+K: reset audio & subtitle delay (VLC)
                     self.reset_sync_delays();
+                    return;
+                }
+                VK_OEM_COMMA => {
+                    // Ctrl+,: open Settings
+                    self.open_settings_dialog();
                     return;
                 }
                 VK_OEM_PLUS | VK_ADD => {
@@ -8933,6 +9106,11 @@ pub fn run(initial_file: Option<PathBuf>) {
         };
         RegisterClassExW(&wc_preview);
 
+        // Load persisted preferences before creating any window so appearance
+        // globals, placement and Always on Top are right from the first frame.
+        let startup_prefs = crate::settings::Prefs::load();
+        crate::gdi::apply_appearance(&startup_prefs);
+
         // Center 1180x720 window on primary monitor (first launch), otherwise
         // restore the last remembered normal window size/position and maximized
         // state (never fullscreen).
@@ -8942,8 +9120,13 @@ pub fn run(initial_file: Option<PathBuf>) {
         let mut win_h = 720.min(scr_h - 80);
         let mut pos_x = ((scr_w - win_w) / 2).max(0);
         let mut pos_y = ((scr_h - win_h) / 2).max(0);
-        let restore_maximized = crate::settings::window_maximized();
-        if let Some((sx, sy, sw, sh)) = crate::settings::window_rect() {
+        let remember_placement = startup_prefs.remember_placement;
+        let restore_maximized = remember_placement && crate::settings::window_maximized();
+        if let Some((sx, sy, sw, sh)) = if remember_placement {
+            crate::settings::window_rect()
+        } else {
+            None
+        } {
             let vw = sw.max(640);
             let vh = sh.max(380);
             let rect = RECT {
@@ -8968,8 +9151,14 @@ pub fn run(initial_file: Option<PathBuf>) {
         }
 
         let title = to_wide("ViewItAll");
+        let ex_style = WS_EX_ACCEPTFILES
+            | if startup_prefs.always_on_top {
+                WS_EX_TOPMOST
+            } else {
+                0
+            };
         let hwnd = CreateWindowExW(
-            WS_EX_ACCEPTFILES,
+            ex_style,
             main_class.as_ptr(),
             title.as_ptr(),
             WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
@@ -9160,27 +9349,28 @@ pub fn run(initial_file: Option<PathBuf>) {
             fullscreen: false,
             saved_placement: std::mem::zeroed(),
             saved_style: 0,
-            always_on_top: false,
-            autohide_in_window: false,
+            always_on_top: startup_prefs.always_on_top,
+            autohide_in_window: startup_prefs.autohide_controls,
             chrome_visible: true,
             chrome_anim: 1.0,
             trim_replace_target: None,
             trim_finalize_stopped: false,
             library_view: false,
             library_tab: LibTab::Favorites,
-            library_tiles: true,
+            library_tiles: startup_prefs.library_tiles,
             library_scroll: 0,
             library_items: Vec::new(),
             library_selected: None,
             library_albums: Vec::new(),
             lib_fav_count: 0,
+            lib_album_counts: Vec::new(),
             lib_resume_play: false,
             trim_start: 0.0,
             trim_end: 0.0,
             trim_mode: TrimMode::LosslessCopy,
             trim_include_subs: true,
             trim_loop_preview: false,
-            loop_video: crate::settings::loop_video(),
+            loop_video: startup_prefs.loop_video,
             drag_mode: DragMode::None,
             hover_id: HitId::None,
             mouse_pos: (0, 0),
@@ -9223,8 +9413,10 @@ pub fn run(initial_file: Option<PathBuf>) {
             PostMessageW(hwnd, WM_APP_OPEN_INITIAL, 0, 0);
         }
 
-        // Silent background GitHub update check
-        (*app_ptr).updater.check_for_updates(false, update_wakeup);
+        // Silent background GitHub update check (can be turned off in Settings)
+        if startup_prefs.check_updates_startup {
+            (*app_ptr).updater.check_for_updates(false, update_wakeup);
+        }
 
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
@@ -9546,12 +9738,26 @@ unsafe extern "system" fn main_wnd_proc(
 }
 
 // ============================================================================
-// Lightweight Native Modal URL Input Dialog (Zero Airspace Conflict)
+// Fluent modal text prompt (New Album / Open Stream URL): custom-painted dark
+// card with a real EDIT child, rounded region + drop shadow.
 // ============================================================================
 struct UrlDialogState {
     edit_hwnd: HWND,
     result: Option<String>,
     done: bool,
+    ok_btn: IRect,
+    cancel_btn: IRect,
+    close_btn: IRect,
+    hover: u8,
+    edit_focused: bool,
+    brush_bg: HBRUSH,
+    fonts: FontPack,
+    title: String,
+    prompt: String,
+    ok_label: String,
+    title_h: i32,
+    edit_frame: IRect,
+    dpi: u32,
 }
 
 /// Append " (2)", " (3)" ... when the target file already exists so
@@ -9952,8 +10158,8 @@ fn copy_text_to_clipboard(hwnd: HWND, text: &str) -> bool {
     }
 }
 
-/// Simple modal text prompt (same look as the URL dialog) used for "New Album".
-fn show_text_input_modal(
+/// Modal dark Fluent text prompt used for "New Album" and "Open Stream URL".
+fn show_fluent_text_modal(
     owner: HWND,
     hinstance: HINSTANCE,
     dlg_title: &str,
@@ -9962,36 +10168,57 @@ fn show_text_input_modal(
     ok_label: &str,
 ) -> Option<String> {
     unsafe {
+        let dpi = {
+            let d = GetDpiForWindow(owner);
+            if d == 0 { 96 } else { d }
+        };
+        let sc = |px: i32| (px * dpi as i32 + 48) / 96;
         let cls = to_wide("ViewItAllTextDlgClass");
         let wc = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-            style: 0,
+            style: CS_DROPSHADOW,
             lpfnWndProc: Some(url_dlg_proc),
             cbClsExtra: 0,
             cbWndExtra: 0,
             hInstance: hinstance,
             hIcon: std::ptr::null_mut(),
             hCursor: LoadCursorW(std::ptr::null_mut(), IDC_ARROW),
-            hbrBackground: CreateSolidBrush(CS6_PANEL),
+            hbrBackground: std::ptr::null_mut(),
             lpszMenuName: std::ptr::null(),
             lpszClassName: cls.as_ptr(),
             hIconSm: std::ptr::null_mut(),
         };
         RegisterClassExW(&wc);
 
+        let fonts = FontPack::new(dpi);
+        let pad = sc(20);
+        let title_h = sc(46);
+        let prompt_h = if prompt.is_empty() { 0 } else { sc(24) };
+        let edit_y = title_h + sc(2) + prompt_h;
+        let edit_h = sc(36);
+        let btn_h = sc(34);
+        let btn_y = edit_y + edit_h + sc(16);
+        let dw = sc(420);
+        let dh = btn_y + btn_h + sc(16);
+
+        let ok_w = sc(96);
+        let cancel_w = sc(88);
+        let ok_btn = IRect::new(dw - pad - ok_w, btn_y, ok_w, btn_h);
+        let cancel_btn = IRect::new(ok_btn.x - sc(8) - cancel_w, btn_y, cancel_w, btn_h);
+        let close_btn = IRect::new(dw - sc(14) - sc(28), sc(9), sc(28), sc(28));
+        let edit_frame = IRect::new(pad, edit_y, dw - pad * 2, edit_h);
+
         let mut owner_rc: RECT = std::mem::zeroed();
         GetWindowRect(owner, &mut owner_rc);
-        let dw = 440;
-        let dh = 164;
         let dx = owner_rc.left + (owner_rc.right - owner_rc.left - dw) / 2;
         let dy = owner_rc.top + (owner_rc.bottom - owner_rc.top - dh) / 2;
 
         let wtitle = to_wide(dlg_title);
         let dlg = CreateWindowExW(
-            WS_EX_DLGMODALFRAME,
+            WS_EX_TOOLWINDOW,
             cls.as_ptr(),
             wtitle.as_ptr(),
-            WS_POPUP | WS_CAPTION | WS_SYSMENU,
+            WS_POPUP,
             dx,
             dy,
             dw,
@@ -10004,6 +10231,9 @@ fn show_text_input_modal(
         if dlg.is_null() {
             return None;
         }
+        let rad = sc(12);
+        let rgn = CreateRoundRectRgn(0, 0, dw + 1, dh + 1, rad, rad);
+        SetWindowRgn(dlg, rgn, 0);
         allow_dark_mode_for_window(dlg);
         let dark: i32 = 1;
         let _ = DwmSetWindowAttribute(
@@ -10014,89 +10244,53 @@ fn show_text_input_modal(
         );
 
         let edit_cls = to_wide("EDIT");
-        let btn_cls = to_wide("BUTTON");
-        let static_cls = to_wide("STATIC");
-        let font = FontPack::new(96);
-
-        let prompt_w = to_wide(prompt);
-        let prompt_ctl = CreateWindowExW(
-            0,
-            static_cls.as_ptr(),
-            prompt_w.as_ptr(),
-            WS_CHILD | WS_VISIBLE,
-            14,
-            12,
-            dw - 42,
-            20,
-            dlg,
-            0 as HMENU,
-            hinstance,
-            std::ptr::null(),
-        );
-        SendMessageW(prompt_ctl, WM_SETFONT, font.ui_small as WPARAM, 1);
-
+        let edit_x = edit_frame.x + sc(8);
+        let edit_w = (edit_frame.w - sc(16)).max(sc(20));
+        let edit_text_h = sc(20);
+        let edit_child_y = edit_frame.y + (edit_frame.h - edit_text_h) / 2;
         let edit = CreateWindowExW(
-            WS_EX_CLIENTEDGE,
+            0,
             edit_cls.as_ptr(),
             std::ptr::null(),
             WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL as u32,
-            14,
-            40,
-            dw - 42,
-            24,
+            edit_x,
+            edit_child_y,
+            edit_w,
+            edit_text_h,
             dlg,
             101 as HMENU,
             hinstance,
             std::ptr::null(),
         );
-        SendMessageW(edit, WM_SETFONT, font.ui as WPARAM, 1);
+        SendMessageW(edit, WM_SETFONT, fonts.ui as WPARAM, 1);
         let init_w = to_wide(initial);
         SetWindowTextW(edit, init_w.as_ptr());
-
-        let ok_txt = to_wide(ok_label);
-        let ok_btn = CreateWindowExW(
-            0,
-            btn_cls.as_ptr(),
-            ok_txt.as_ptr(),
-            WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON as u32,
-            dw - 190,
-            86,
-            82,
-            28,
-            dlg,
-            1 as HMENU,
-            hinstance,
-            std::ptr::null(),
-        );
-        SendMessageW(ok_btn, WM_SETFONT, font.ui as WPARAM, 1);
-
-        let can_txt = to_wide("Cancel");
-        let can_btn = CreateWindowExW(
-            0,
-            btn_cls.as_ptr(),
-            can_txt.as_ptr(),
-            WS_CHILD | WS_VISIBLE,
-            dw - 100,
-            86,
-            82,
-            28,
-            dlg,
-            2 as HMENU,
-            hinstance,
-            std::ptr::null(),
-        );
-        SendMessageW(can_btn, WM_SETFONT, font.ui as WPARAM, 1);
 
         let mut st = UrlDialogState {
             edit_hwnd: edit,
             result: None,
             done: false,
+            ok_btn,
+            cancel_btn,
+            close_btn,
+            hover: 0,
+            edit_focused: true,
+            brush_bg: CreateSolidBrush(rgb(24, 24, 29)),
+            fonts,
+            title: dlg_title.to_string(),
+            prompt: prompt.to_string(),
+            ok_label: ok_label.to_string(),
+            title_h,
+            edit_frame,
+            dpi,
         };
         SetWindowLongPtrW(dlg, GWLP_USERDATA, (&mut st as *mut UrlDialogState) as isize);
 
         EnableWindow(owner, 0);
         ShowWindow(dlg, SW_SHOW);
+        SetForegroundWindow(dlg);
         SetFocus(edit);
+        SendMessageW(edit, 0x00B1, 0, -1); // EM_SETSEL: select the initial text
 
         let mut msg: MSG = std::mem::zeroed();
         while !st.done && GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
@@ -10115,152 +10309,25 @@ fn show_text_input_modal(
         EnableWindow(owner, 1);
         SetForegroundWindow(owner);
         DestroyWindow(dlg);
+        DeleteObject(st.brush_bg);
         st.result
     }
 }
 
+/// Simple modal text prompt used for "New Album".
+fn show_text_input_modal(
+    owner: HWND,
+    hinstance: HINSTANCE,
+    dlg_title: &str,
+    prompt: &str,
+    initial: &str,
+    ok_label: &str,
+) -> Option<String> {
+    show_fluent_text_modal(owner, hinstance, dlg_title, prompt, initial, ok_label)
+}
+
 fn show_url_input_modal(owner: HWND, hinstance: HINSTANCE) -> Option<String> {
-    unsafe {
-        let cls = to_wide("ViewItAllUrlDlgClass");
-        let wc = WNDCLASSEXW {
-            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-            style: 0,
-            lpfnWndProc: Some(url_dlg_proc),
-            cbClsExtra: 0,
-            cbWndExtra: 0,
-            hInstance: hinstance,
-            hIcon: std::ptr::null_mut(),
-            hCursor: LoadCursorW(std::ptr::null_mut(), IDC_ARROW),
-            hbrBackground: CreateSolidBrush(CS6_PANEL),
-            lpszMenuName: std::ptr::null(),
-            lpszClassName: cls.as_ptr(),
-            hIconSm: std::ptr::null_mut(),
-        };
-        RegisterClassExW(&wc);
-
-        let mut owner_rc = RECT {
-            left: 0,
-            top: 0,
-            right: 0,
-            bottom: 0,
-        };
-        GetWindowRect(owner, &mut owner_rc);
-        let dw = 440;
-        let dh = 128;
-        let dx = owner_rc.left + (owner_rc.right - owner_rc.left - dw) / 2;
-        let dy = owner_rc.top + (owner_rc.bottom - owner_rc.top - dh) / 2;
-
-        let title = to_wide("Open Stream URL");
-        let dlg = CreateWindowExW(
-            WS_EX_DLGMODALFRAME,
-            cls.as_ptr(),
-            title.as_ptr(),
-            WS_POPUP | WS_CAPTION | WS_SYSMENU,
-            dx,
-            dy,
-            dw,
-            dh,
-            owner,
-            std::ptr::null_mut(),
-            hinstance,
-            std::ptr::null(),
-        );
-        if dlg.is_null() {
-            return None;
-        }
-        allow_dark_mode_for_window(dlg);
-        let dark: i32 = 1;
-        let _ = DwmSetWindowAttribute(
-            dlg,
-            DWMWA_USE_IMMERSIVE_DARK_MODE,
-            (&dark as *const i32).cast(),
-            4,
-        );
-
-        let edit_cls = to_wide("EDIT");
-        let btn_cls = to_wide("BUTTON");
-        let font = FontPack::new(96);
-
-        let edit = CreateWindowExW(
-            WS_EX_CLIENTEDGE,
-            edit_cls.as_ptr(),
-            std::ptr::null(),
-            WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL as u32,
-            14,
-            18,
-            dw - 42,
-            24,
-            dlg,
-            101 as HMENU,
-            hinstance,
-            std::ptr::null(),
-        );
-        SendMessageW(edit, WM_SETFONT, font.ui as WPARAM, 1);
-
-        let ok_txt = to_wide("Play");
-        let ok_btn = CreateWindowExW(
-            0,
-            btn_cls.as_ptr(),
-            ok_txt.as_ptr(),
-            WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON as u32,
-            dw - 178,
-            56,
-            72,
-            26,
-            dlg,
-            1 as HMENU,
-            hinstance,
-            std::ptr::null(),
-        );
-        SendMessageW(ok_btn, WM_SETFONT, font.ui as WPARAM, 1);
-
-        let can_txt = to_wide("Cancel");
-        let can_btn = CreateWindowExW(
-            0,
-            btn_cls.as_ptr(),
-            can_txt.as_ptr(),
-            WS_CHILD | WS_VISIBLE,
-            dw - 100,
-            56,
-            72,
-            26,
-            dlg,
-            2 as HMENU,
-            hinstance,
-            std::ptr::null(),
-        );
-        SendMessageW(can_btn, WM_SETFONT, font.ui as WPARAM, 1);
-
-        let mut st = UrlDialogState {
-            edit_hwnd: edit,
-            result: None,
-            done: false,
-        };
-        SetWindowLongPtrW(dlg, GWLP_USERDATA, (&mut st as *mut UrlDialogState) as isize);
-
-        EnableWindow(owner, 0);
-        ShowWindow(dlg, SW_SHOW);
-        SetFocus(edit);
-
-        let mut msg: MSG = std::mem::zeroed();
-        while !st.done && GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
-            if msg.message == WM_KEYDOWN && msg.wParam == VK_RETURN as usize {
-                SendMessageW(dlg, WM_COMMAND, 1, 0);
-                continue;
-            }
-            if msg.message == WM_KEYDOWN && msg.wParam == VK_ESCAPE as usize {
-                SendMessageW(dlg, WM_COMMAND, 2, 0);
-                continue;
-            }
-            TranslateMessage(&msg);
-            DispatchMessageW(&msg);
-        }
-
-        EnableWindow(owner, 1);
-        SetForegroundWindow(owner);
-        DestroyWindow(dlg);
-        st.result
-    }
+    show_fluent_text_modal(owner, hinstance, "Open Stream URL", "", "", "Play")
 }
 
 unsafe extern "system" fn url_dlg_proc(
@@ -10270,40 +10337,1115 @@ unsafe extern "system" fn url_dlg_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut UrlDialogState;
-    if !ptr.is_null() {
-        let st = unsafe { &mut *ptr };
-        match msg {
-            WM_COMMAND => {
-                let id = (wparam & 0xFFFF) as u16;
-                if id == 1 {
-                    let len = unsafe { GetWindowTextLengthW(st.edit_hwnd) };
-                    if len > 0 {
-                        let mut buf = vec![0u16; (len + 1) as usize];
-                        unsafe {
-                            GetWindowTextW(st.edit_hwnd, buf.as_mut_ptr(), len + 1);
-                        }
-                        if let Ok(s) = String::from_utf16(&buf[..len as usize]) {
-                            let t = s.trim().to_string();
-                            if !t.is_empty() {
-                                st.result = Some(t);
+    if ptr.is_null() {
+        return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+    }
+    let st = unsafe { &mut *ptr };
+    match msg {
+        WM_COMMAND => {
+            let code = ((wparam >> 16) & 0xFFFF) as u16;
+            if lparam == 0 {
+                match wparam & 0xFFFF {
+                    1 => {
+                        let len = unsafe { GetWindowTextLengthW(st.edit_hwnd) };
+                        if len > 0 {
+                            let mut buf = vec![0u16; (len + 1) as usize];
+                            unsafe {
+                                GetWindowTextW(st.edit_hwnd, buf.as_mut_ptr(), len + 1);
+                            }
+                            if let Ok(s) = String::from_utf16(&buf[..len as usize]) {
+                                let t = s.trim().to_string();
+                                if !t.is_empty() {
+                                    st.result = Some(t);
+                                    st.done = true;
+                                }
                             }
                         }
                     }
-                    st.done = true;
-                    return 0;
-                } else if id == 2 {
-                    st.done = true;
-                    return 0;
+                    2 => st.done = true,
+                    _ => {}
+                }
+            } else if code == 0x0100 || code == 0x0200 || code == 0x0300 {
+                // EN_SETFOCUS / EN_KILLFOCUS / EN_CHANGE on the edit field.
+                if code != 0x0300 {
+                    st.edit_focused = code == 0x0100;
+                }
+                unsafe {
+                    InvalidateRect(hwnd, std::ptr::null(), 0);
                 }
             }
-            WM_CLOSE => {
-                st.done = true;
-                return 0;
+            0
+        }
+        WM_CLOSE => {
+            st.done = true;
+            0
+        }
+        WM_ERASEBKGND => 1,
+        WM_SIZE => {
+            let w = (lparam & 0xFFFF) as i32;
+            let h = ((lparam >> 16) & 0xFFFF) as i32;
+            let rad = (12 * st.dpi as i32 + 48) / 96;
+            let rgn = unsafe { CreateRoundRectRgn(0, 0, w + 1, h + 1, rad, rad) };
+            unsafe {
+                SetWindowRgn(hwnd, rgn, 1);
             }
-            _ => {}
+            0
+        }
+        WM_NCHITTEST => {
+            let mut pt = POINT {
+                x: (lparam & 0xFFFF) as i16 as i32,
+                y: ((lparam >> 16) & 0xFFFF) as i16 as i32,
+            };
+            unsafe {
+                ScreenToClient(hwnd, &mut pt);
+            }
+            if pt.y < st.title_h && !st.close_btn.contains(pt.x, pt.y) {
+                return HTCAPTION as LRESULT;
+            }
+            HTCLIENT as LRESULT
+        }
+        WM_MOUSEMOVE => {
+            let x = (lparam & 0xFFFF) as i16 as i32;
+            let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
+            let hov = if st.ok_btn.contains(x, y) {
+                1
+            } else if st.cancel_btn.contains(x, y) {
+                2
+            } else if st.close_btn.contains(x, y) {
+                3
+            } else {
+                0
+            };
+            if hov != st.hover {
+                st.hover = hov;
+                unsafe {
+                    InvalidateRect(hwnd, std::ptr::null(), 0);
+                }
+            }
+            unsafe {
+                let mut tme: TRACKMOUSEEVENT = std::mem::zeroed();
+                tme.cbSize = std::mem::size_of::<TRACKMOUSEEVENT>() as u32;
+                tme.dwFlags = TME_LEAVE;
+                tme.hwndTrack = hwnd;
+                TrackMouseEvent(&mut tme);
+            }
+            0
+        }
+        WM_MOUSELEAVE_MSG => {
+            if st.hover != 0 {
+                st.hover = 0;
+                unsafe {
+                    InvalidateRect(hwnd, std::ptr::null(), 0);
+                }
+            }
+            0
+        }
+        WM_LBUTTONDOWN => {
+            let x = (lparam & 0xFFFF) as i16 as i32;
+            let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
+            if st.ok_btn.contains(x, y) {
+                if unsafe { GetWindowTextLengthW(st.edit_hwnd) } > 0 {
+                    unsafe {
+                        SendMessageW(hwnd, WM_COMMAND, 1, 0);
+                    }
+                }
+            } else if st.cancel_btn.contains(x, y) || st.close_btn.contains(x, y) {
+                unsafe {
+                    SendMessageW(hwnd, WM_COMMAND, 2, 0);
+                }
+            }
+            0
+        }
+        WM_CTLCOLOREDIT => {
+            let hdc = wparam as HDC;
+            unsafe {
+                SetTextColor(hdc, CS6_TEXT_BRIGHT);
+                SetBkColor(hdc, rgb(24, 24, 29));
+            }
+            st.brush_bg as LRESULT
+        }
+        WM_PAINT => unsafe {
+            let mut ps: PAINTSTRUCT = std::mem::zeroed();
+            let hdc = BeginPaint(hwnd, &mut ps);
+            let mut rc: RECT = std::mem::zeroed();
+            GetClientRect(hwnd, &mut rc);
+            let w = rc.right - rc.left;
+            let h = rc.bottom - rc.top;
+            let sc = |px: i32| (px * st.dpi as i32 + 48) / 96;
+            let rad = sc(12);
+            fill_rect(hdc, IRect::new(0, 0, w, h), rgb(31, 31, 36));
+            for i in 0..sc(1).max(1) {
+                stroke_round_rect(
+                    hdc,
+                    IRect::new(i, i, w - 2 * i, h - 2 * i),
+                    (rad - i).max(1),
+                    rgb(64, 62, 72),
+                    1,
+                );
+            }
+            let pad = sc(20);
+            let title_r = IRect::new(
+                pad,
+                sc(10),
+                (w - pad - st.close_btn.w - sc(8)).max(0),
+                sc(30),
+            );
+            draw_text(
+                hdc,
+                title_r,
+                &st.title,
+                st.fonts.ui_title,
+                CS6_TEXT_BRIGHT,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+            );
+            let cb = st.close_btn;
+            if st.hover == 3 {
+                fill_round_rect_alpha(hdc, cb, sc(7), rgb(255, 255, 255), 0.10);
+            }
+            draw_text(
+                hdc,
+                cb,
+                "✕",
+                st.fonts.ui_small,
+                if st.hover == 3 { CS6_TEXT_BRIGHT } else { CS6_TEXT_DIM },
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+            );
+            if !st.prompt.is_empty() {
+                let pr = IRect::new(pad, sc(48), (w - pad * 2).max(0), sc(20));
+                draw_text(
+                    hdc,
+                    pr,
+                    &st.prompt,
+                    st.fonts.ui,
+                    CS6_TEXT_DIM,
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+                );
+            }
+            let ef = st.edit_frame;
+            fill_round_rect(hdc, ef, sc(8), rgb(24, 24, 29));
+            let ef_col = if st.edit_focused {
+                accent()
+            } else {
+                rgb(66, 64, 74)
+            };
+            stroke_round_rect(hdc, ef, sc(8), ef_col, if st.edit_focused { 2 } else { 1 });
+            let ob = st.ok_btn;
+            let ok_enabled = GetWindowTextLengthW(st.edit_hwnd) > 0;
+            if ok_enabled {
+                let ok_bg = if st.hover == 1 {
+                    blend_rgb(accent(), rgb(255, 255, 255), 0.14)
+                } else {
+                    accent()
+                };
+                fill_round_rect(hdc, ob, ob.h / 2, ok_bg);
+            } else {
+                fill_round_rect_alpha(hdc, ob, ob.h / 2, rgb(255, 255, 255), 0.06);
+            }
+            draw_text(
+                hdc,
+                ob,
+                &st.ok_label,
+                st.fonts.ui_bold,
+                if ok_enabled {
+                    rgb(20, 17, 22)
+                } else {
+                    CS6_TEXT_DISABLED
+                },
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+            );
+            let cn = st.cancel_btn;
+            if st.hover == 2 {
+                fill_round_rect_alpha(hdc, cn, cn.h / 2, rgb(255, 255, 255), 0.10);
+            } else {
+                fill_round_rect_alpha(hdc, cn, cn.h / 2, rgb(255, 255, 255), 0.05);
+            }
+            stroke_round_rect(hdc, cn, cn.h / 2, rgb(72, 70, 80), 1);
+            draw_text(
+                hdc,
+                cn,
+                "Cancel",
+                st.fonts.ui,
+                CS6_TEXT,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+            );
+            EndPaint(hwnd, &ps);
+            0
+        },
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+// ============================================================================
+// Settings dialog (dark Fluent modal, drawn with the same glass palette)
+// ============================================================================
+const SET_DONE: u8 = 1;
+const SET_RESET: u8 = 2;
+const SET_CLOSE: u8 = 3;
+const SET_SWATCH0: u8 = 10; // 10..=14
+const SET_SLIDER: u8 = 20;
+const SET_TGL_BACKDROP: u8 = 30;
+const SET_TGL_LOOP: u8 = 31;
+const SET_TGL_AUTOHIDE: u8 = 32;
+const SET_TGL_TRIMLOOP: u8 = 33;
+const SET_TGL_TOPMOST: u8 = 34;
+const SET_TGL_REMEMBER: u8 = 35;
+const SET_TGL_UPDATES: u8 = 36;
+const SET_TGL_THUMBS: u8 = 37;
+const SET_SEG_TILES: u8 = 40;
+const SET_SEG_DETAILS: u8 = 41;
+
+struct SettingsLayout {
+    w: i32,
+    h: i32,
+    title_h: i32,
+    close_btn: IRect,
+    done_btn: IRect,
+    reset_btn: IRect,
+    sec_appearance: IRect,
+    sec_playback: IRect,
+    sec_window: IRect,
+    lbl_accent: IRect,
+    swatches: [IRect; 5],
+    lbl_opacity: IRect,
+    slider: IRect,
+    val_opacity: IRect,
+    lbl_glow: IRect,
+    tgl_glow: IRect,
+    lbl_lib_layout: IRect,
+    seg_tiles: IRect,
+    seg_details: IRect,
+    lbl_loop: IRect,
+    tgl_loop: IRect,
+    lbl_autohide: IRect,
+    tgl_autohide: IRect,
+    lbl_trimloop: IRect,
+    tgl_trimloop: IRect,
+    lbl_topmost: IRect,
+    tgl_topmost: IRect,
+    lbl_remember: IRect,
+    tgl_remember: IRect,
+    lbl_updates: IRect,
+    tgl_updates: IRect,
+    lbl_thumbs: IRect,
+    tgl_thumbs: IRect,
+}
+
+fn settings_layout(dpi: u32) -> SettingsLayout {
+    let sc = |px: i32| (px * dpi as i32 + 48) / 96;
+    let w = sc(560);
+    let pad = sc(22);
+    let row_h = sc(32);
+    let sec_h = sc(28);
+    let sw_w = sc(42);
+    let sw_h = sc(24);
+    let right = w - pad;
+    let mut y = sc(54);
+
+    let title_h = sc(46);
+    let close_btn = IRect::new(w - sc(14) - sc(28), sc(9), sc(28), sc(28));
+
+    let sec_appearance = IRect::new(pad, y, w - pad * 2, sec_h);
+    y += sec_h + sc(2);
+    let lbl_accent = IRect::new(pad, y, sc(200), row_h);
+    let sw_w_hit = sc(28);
+    let sw_gap = sc(4);
+    let sw_total = 5 * sw_w_hit + 4 * sw_gap;
+    let sw_start = right - sw_total;
+    let swatches: [IRect; 5] = std::array::from_fn(|i| {
+        IRect::new(
+            sw_start + i as i32 * (sw_w_hit + sw_gap),
+            y,
+            sw_w_hit,
+            row_h,
+        )
+    });
+    y += row_h;
+
+    let lbl_opacity = IRect::new(pad, y, sc(200), row_h);
+    let val_w = sc(44);
+    let val_opacity = IRect::new(right - val_w, y, val_w, row_h);
+    let slider_w = sc(168);
+    let slider = IRect::new(
+        right - val_w - sc(10) - slider_w,
+        y,
+        slider_w,
+        row_h,
+    );
+    y += row_h;
+
+    let lbl_glow = IRect::new(pad, y, sc(300), row_h);
+    let tgl_glow = IRect::new(right - sw_w, y + (row_h - sw_h) / 2, sw_w, sw_h);
+    y += row_h;
+
+    let lbl_lib_layout = IRect::new(pad, y, sc(240), row_h);
+    let seg_h = sc(28);
+    let seg_w = sc(68);
+    let seg_gap = sc(2);
+    let seg_x = right - (seg_w * 2 + seg_gap);
+    let seg_tiles = IRect::new(seg_x, y + (row_h - seg_h) / 2, seg_w, seg_h);
+    let seg_details = IRect::new(
+        seg_x + seg_w + seg_gap,
+        y + (row_h - seg_h) / 2,
+        seg_w,
+        seg_h,
+    );
+    y += row_h + sc(10);
+
+    let sec_playback = IRect::new(pad, y, w - pad * 2, sec_h);
+    y += sec_h + sc(2);
+    let lbl_loop = IRect::new(pad, y, sc(320), row_h);
+    let tgl_loop = IRect::new(right - sw_w, y + (row_h - sw_h) / 2, sw_w, sw_h);
+    y += row_h;
+
+    let lbl_autohide = IRect::new(pad, y, sc(340), row_h);
+    let tgl_autohide = IRect::new(right - sw_w, y + (row_h - sw_h) / 2, sw_w, sw_h);
+    y += row_h;
+
+    let lbl_trimloop = IRect::new(pad, y, sc(300), row_h);
+    let tgl_trimloop = IRect::new(right - sw_w, y + (row_h - sw_h) / 2, sw_w, sw_h);
+    y += row_h + sc(10);
+
+    let sec_window = IRect::new(pad, y, w - pad * 2, sec_h);
+    y += sec_h + sc(2);
+    let lbl_topmost = IRect::new(pad, y, sc(320), row_h);
+    let tgl_topmost = IRect::new(right - sw_w, y + (row_h - sw_h) / 2, sw_w, sw_h);
+    y += row_h;
+
+    let lbl_remember = IRect::new(pad, y, sc(360), row_h);
+    let tgl_remember = IRect::new(right - sw_w, y + (row_h - sw_h) / 2, sw_w, sw_h);
+    y += row_h;
+
+    let lbl_updates = IRect::new(pad, y, sc(320), row_h);
+    let tgl_updates = IRect::new(right - sw_w, y + (row_h - sw_h) / 2, sw_w, sw_h);
+    y += row_h;
+
+    let lbl_thumbs = IRect::new(pad, y, sc(360), row_h);
+    let tgl_thumbs = IRect::new(right - sw_w, y + (row_h - sw_h) / 2, sw_w, sw_h);
+    y += row_h + sc(14);
+
+    let btn_h = sc(34);
+    let done_w = sc(92);
+    let reset_w = sc(150);
+    let done_btn = IRect::new(right - done_w, y, done_w, btn_h);
+    let reset_btn = IRect::new(pad, y, reset_w, btn_h);
+    let h = y + btn_h + sc(18);
+
+    SettingsLayout {
+        w,
+        h,
+        title_h,
+        close_btn,
+        done_btn,
+        reset_btn,
+        sec_appearance,
+        sec_playback,
+        sec_window,
+        lbl_accent,
+        swatches,
+        lbl_opacity,
+        slider,
+        val_opacity,
+        lbl_glow,
+        tgl_glow,
+        lbl_lib_layout,
+        seg_tiles,
+        seg_details,
+        lbl_loop,
+        tgl_loop,
+        lbl_autohide,
+        tgl_autohide,
+        lbl_trimloop,
+        tgl_trimloop,
+        lbl_topmost,
+        tgl_topmost,
+        lbl_remember,
+        tgl_remember,
+        lbl_updates,
+        tgl_updates,
+        lbl_thumbs,
+        tgl_thumbs,
+    }
+}
+
+struct SettingsDlgState {
+    prefs: crate::settings::Prefs,
+    explorer_thumbs: bool,
+    has_thumb_dll: bool,
+    done: bool,
+    hover: u8,
+    drag_slider: bool,
+    brush_bg: HBRUSH,
+    fonts: FontPack,
+    dpi: u32,
+    layout: SettingsLayout,
+}
+
+fn settings_commit(st: &mut SettingsDlgState) {
+    st.prefs.save();
+    crate::gdi::apply_appearance(&st.prefs);
+}
+
+fn settings_hit(st: &SettingsDlgState, x: i32, y: i32) -> u8 {
+    let l = &st.layout;
+    if l.close_btn.contains(x, y) {
+        return SET_CLOSE;
+    }
+    if l.done_btn.contains(x, y) {
+        return SET_DONE;
+    }
+    if l.reset_btn.contains(x, y) {
+        return SET_RESET;
+    }
+    for (i, r) in l.swatches.iter().enumerate() {
+        if r.contains(x, y) {
+            return SET_SWATCH0 + i as u8;
         }
     }
-    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+    if l.slider.contains(x, y) {
+        return SET_SLIDER;
+    }
+    let toggles = [
+        (l.tgl_glow, SET_TGL_BACKDROP),
+        (l.tgl_loop, SET_TGL_LOOP),
+        (l.tgl_autohide, SET_TGL_AUTOHIDE),
+        (l.tgl_trimloop, SET_TGL_TRIMLOOP),
+        (l.tgl_topmost, SET_TGL_TOPMOST),
+        (l.tgl_remember, SET_TGL_REMEMBER),
+        (l.tgl_updates, SET_TGL_UPDATES),
+        (l.tgl_thumbs, SET_TGL_THUMBS),
+    ];
+    for (r, id) in toggles {
+        if r.contains(x, y) {
+            return id;
+        }
+    }
+    if l.seg_tiles.contains(x, y) {
+        return SET_SEG_TILES;
+    }
+    if l.seg_details.contains(x, y) {
+        return SET_SEG_DETAILS;
+    }
+    0
+}
+
+fn settings_apply_slider(st: &mut SettingsDlgState, x: i32) {
+    let r = st.layout.slider;
+    let ratio = ((x - r.x) as f32 / r.w.max(1) as f32).clamp(0.0, 1.0);
+    let raw = 50.0 + ratio * 50.0;
+    let pct = ((raw / 5.0).round() * 5.0).clamp(50.0, 100.0) as u8;
+    if st.prefs.panel_opacity != pct {
+        st.prefs.panel_opacity = pct;
+        settings_commit(st);
+    }
+}
+
+fn settings_click(st: &mut SettingsDlgState, id: u8, x: i32) {
+    match id {
+        SET_DONE | SET_CLOSE => st.done = true,
+        SET_RESET => {
+            st.prefs = crate::settings::Prefs::default();
+            settings_commit(st);
+        }
+        SET_SWATCH0..=14 => {
+            let idx = (id - SET_SWATCH0) as usize;
+            if let Some((_, _, _)) = ACCENT_OPTIONS.get(idx) {
+                st.prefs.accent = ACCENT_OPTIONS[idx].0.to_string();
+                settings_commit(st);
+            }
+        }
+        SET_SLIDER => {
+            st.drag_slider = true;
+            settings_apply_slider(st, x);
+        }
+        SET_TGL_BACKDROP => {
+            st.prefs.backdrop_glow = !st.prefs.backdrop_glow;
+            settings_commit(st);
+        }
+        SET_TGL_LOOP => {
+            st.prefs.loop_video = !st.prefs.loop_video;
+            settings_commit(st);
+        }
+        SET_TGL_AUTOHIDE => {
+            st.prefs.autohide_controls = !st.prefs.autohide_controls;
+            settings_commit(st);
+        }
+        SET_TGL_TRIMLOOP => {
+            st.prefs.trim_loop_preview = !st.prefs.trim_loop_preview;
+            settings_commit(st);
+        }
+        SET_TGL_TOPMOST => {
+            st.prefs.always_on_top = !st.prefs.always_on_top;
+            settings_commit(st);
+        }
+        SET_TGL_REMEMBER => {
+            st.prefs.remember_placement = !st.prefs.remember_placement;
+            settings_commit(st);
+        }
+        SET_TGL_UPDATES => {
+            st.prefs.check_updates_startup = !st.prefs.check_updates_startup;
+            settings_commit(st);
+        }
+        SET_TGL_THUMBS => {
+            if st.explorer_thumbs {
+                unregister_user_video_thumbnails();
+                st.explorer_thumbs = false;
+            } else if let Some(dll_path) = find_thumb_provider_dll() {
+                if register_user_video_thumbnails(&dll_path) {
+                    st.explorer_thumbs = true;
+                }
+            }
+        }
+        SET_SEG_TILES => {
+            st.prefs.library_tiles = true;
+            settings_commit(st);
+        }
+        SET_SEG_DETAILS => {
+            st.prefs.library_tiles = false;
+            settings_commit(st);
+        }
+        _ => {}
+    }
+}
+
+fn show_settings_modal(owner: HWND, hinstance: HINSTANCE) {
+    unsafe {
+        let dpi = {
+            let d = GetDpiForWindow(owner);
+            if d == 0 { 96 } else { d }
+        };
+        let cls = to_wide("ViewItAllSettingsDlgClass");
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            style: CS_DROPSHADOW,
+            lpfnWndProc: Some(settings_dlg_proc),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: hinstance,
+            hIcon: std::ptr::null_mut(),
+            hCursor: LoadCursorW(std::ptr::null_mut(), IDC_ARROW),
+            hbrBackground: std::ptr::null_mut(),
+            lpszMenuName: std::ptr::null(),
+            lpszClassName: cls.as_ptr(),
+            hIconSm: std::ptr::null_mut(),
+        };
+        RegisterClassExW(&wc);
+
+        let layout = settings_layout(dpi);
+        let mut owner_rc: RECT = std::mem::zeroed();
+        GetWindowRect(owner, &mut owner_rc);
+        let dx = owner_rc.left + (owner_rc.right - owner_rc.left - layout.w) / 2;
+        let dy = owner_rc.top + (owner_rc.bottom - owner_rc.top - layout.h) / 2;
+        let wtitle = to_wide("Settings");
+        let dlg = CreateWindowExW(
+            WS_EX_TOOLWINDOW,
+            cls.as_ptr(),
+            wtitle.as_ptr(),
+            WS_POPUP,
+            dx,
+            dy,
+            layout.w,
+            layout.h,
+            owner,
+            std::ptr::null_mut(),
+            hinstance,
+            std::ptr::null(),
+        );
+        if dlg.is_null() {
+            return;
+        }
+        let sc = |px: i32| (px * dpi as i32 + 48) / 96;
+        let rad = sc(12);
+        let rgn = CreateRoundRectRgn(0, 0, layout.w + 1, layout.h + 1, rad, rad);
+        SetWindowRgn(dlg, rgn, 0);
+        allow_dark_mode_for_window(dlg);
+        let dark: i32 = 1;
+        let _ = DwmSetWindowAttribute(
+            dlg,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            (&dark as *const i32).cast(),
+            4,
+        );
+
+        let mut st = SettingsDlgState {
+            prefs: crate::settings::Prefs::load(),
+            explorer_thumbs: is_explorer_video_thumbnails_enabled(),
+            has_thumb_dll: find_thumb_provider_dll().is_some(),
+            done: false,
+            hover: 0,
+            drag_slider: false,
+            brush_bg: CreateSolidBrush(rgb(31, 31, 36)),
+            fonts: FontPack::new(dpi),
+            dpi,
+            layout,
+        };
+        SetWindowLongPtrW(dlg, GWLP_USERDATA, (&mut st as *mut SettingsDlgState) as isize);
+
+        EnableWindow(owner, 0);
+        ShowWindow(dlg, SW_SHOW);
+        SetForegroundWindow(dlg);
+
+        let mut msg: MSG = std::mem::zeroed();
+        while !st.done && GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+            if msg.message == WM_KEYDOWN
+                && (msg.wParam == VK_ESCAPE as usize || msg.wParam == VK_RETURN as usize)
+            {
+                st.done = true;
+                continue;
+            }
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+
+        EnableWindow(owner, 1);
+        SetForegroundWindow(owner);
+        DestroyWindow(dlg);
+        DeleteObject(st.brush_bg);
+    }
+}
+
+unsafe extern "system" fn settings_dlg_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut SettingsDlgState;
+    if ptr.is_null() {
+        return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+    }
+    let st = unsafe { &mut *ptr };
+    match msg {
+        WM_CLOSE => {
+            st.done = true;
+            0
+        }
+        WM_ERASEBKGND => 1,
+        WM_SIZE => {
+            let w = (lparam & 0xFFFF) as i32;
+            let h = ((lparam >> 16) & 0xFFFF) as i32;
+            let rad = (12 * st.dpi as i32 + 48) / 96;
+            let rgn = unsafe { CreateRoundRectRgn(0, 0, w + 1, h + 1, rad, rad) };
+            unsafe {
+                SetWindowRgn(hwnd, rgn, 1);
+            }
+            0
+        }
+        WM_NCHITTEST => {
+            let mut pt = POINT {
+                x: (lparam & 0xFFFF) as i16 as i32,
+                y: ((lparam >> 16) & 0xFFFF) as i16 as i32,
+            };
+            unsafe {
+                ScreenToClient(hwnd, &mut pt);
+            }
+            if pt.y < st.layout.title_h && !st.layout.close_btn.contains(pt.x, pt.y) {
+                return HTCAPTION as LRESULT;
+            }
+            HTCLIENT as LRESULT
+        }
+        WM_MOUSEMOVE => {
+            let x = (lparam & 0xFFFF) as i16 as i32;
+            let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
+            if st.drag_slider {
+                settings_apply_slider(st, x);
+                unsafe {
+                    InvalidateRect(hwnd, std::ptr::null(), 0);
+                }
+            } else {
+                let hov = settings_hit(st, x, y);
+                if hov != st.hover {
+                    st.hover = hov;
+                    unsafe {
+                        InvalidateRect(hwnd, std::ptr::null(), 0);
+                    }
+                }
+            }
+            unsafe {
+                let mut tme: TRACKMOUSEEVENT = std::mem::zeroed();
+                tme.cbSize = std::mem::size_of::<TRACKMOUSEEVENT>() as u32;
+                tme.dwFlags = TME_LEAVE;
+                tme.hwndTrack = hwnd;
+                TrackMouseEvent(&mut tme);
+            }
+            0
+        }
+        WM_MOUSELEAVE_MSG => {
+            if st.hover != 0 {
+                st.hover = 0;
+                unsafe {
+                    InvalidateRect(hwnd, std::ptr::null(), 0);
+                }
+            }
+            0
+        }
+        WM_LBUTTONDOWN => {
+            let x = (lparam & 0xFFFF) as i16 as i32;
+            let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
+            let id = settings_hit(st, x, y);
+            settings_click(st, id, x);
+            if id == SET_SLIDER {
+                unsafe {
+                    SetCapture(hwnd);
+                }
+            }
+            if st.done {
+                unsafe {
+                    PostMessageW(hwnd, WM_CLOSE, 0, 0);
+                }
+            } else {
+                unsafe {
+                    InvalidateRect(hwnd, std::ptr::null(), 0);
+                }
+            }
+            0
+        }
+        WM_LBUTTONUP => {
+            if st.drag_slider {
+                st.drag_slider = false;
+                unsafe {
+                    ReleaseCapture();
+                }
+            }
+            0
+        }
+        WM_PAINT => unsafe {
+            let mut ps: PAINTSTRUCT = std::mem::zeroed();
+            let hdc = BeginPaint(hwnd, &mut ps);
+            let mut rc: RECT = std::mem::zeroed();
+            GetClientRect(hwnd, &mut rc);
+            let w = rc.right - rc.left;
+            let h = rc.bottom - rc.top;
+            let sc = |px: i32| (px * st.dpi as i32 + 48) / 96;
+            let rad = sc(12);
+            let l = &st.layout;
+            fill_rect(hdc, IRect::new(0, 0, w, h), rgb(31, 31, 36));
+            for i in 0..sc(1).max(1) {
+                stroke_round_rect(
+                    hdc,
+                    IRect::new(i, i, w - 2 * i, h - 2 * i),
+                    (rad - i).max(1),
+                    rgb(64, 62, 72),
+                    1,
+                );
+            }
+            let pad = sc(22);
+            let title_r = IRect::new(
+                pad,
+                sc(10),
+                (w - pad - l.close_btn.w - sc(8)).max(0),
+                sc(30),
+            );
+            draw_text(
+                hdc,
+                title_r,
+                "Settings",
+                st.fonts.ui_title,
+                CS6_TEXT_BRIGHT,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+            );
+            let cb = l.close_btn;
+            if st.hover == SET_CLOSE {
+                fill_round_rect_alpha(hdc, cb, sc(7), rgb(255, 255, 255), 0.10);
+            }
+            draw_text(
+                hdc,
+                cb,
+                "✕",
+                st.fonts.ui_small,
+                if st.hover == SET_CLOSE {
+                    CS6_TEXT_BRIGHT
+                } else {
+                    CS6_TEXT_DIM
+                },
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+            );
+
+            // Section headers with a quiet hairline to the right.
+            for (hr, label) in [
+                (l.sec_appearance, "Appearance"),
+                (l.sec_playback, "Playback"),
+                (l.sec_window, "Window & system"),
+            ] {
+                draw_text(
+                    hdc,
+                    hr,
+                    label,
+                    st.fonts.ui_bold,
+                    CS6_TEXT_DIM,
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+                );
+                let tw = measure_text_width(hdc, label, st.fonts.ui_bold);
+                let lx = hr.x + tw + sc(12);
+                let lw = hr.right() - lx;
+                if lw > 0 {
+                    fill_rect(
+                        hdc,
+                        IRect::new(lx, hr.cy(), lw, sc(1).max(1)),
+                        rgb(58, 58, 66),
+                    );
+                }
+            }
+
+            let row_label = |r: IRect, text: &str| {
+                draw_text(
+                    hdc,
+                    r,
+                    text,
+                    st.fonts.ui,
+                    CS6_TEXT,
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+                );
+            };
+
+            // Accent swatches
+            row_label(l.lbl_accent, "Accent color");
+            for (i, r) in l.swatches.iter().enumerate() {
+                let key = ACCENT_OPTIONS[i].0;
+                let col = ACCENT_OPTIONS[i].2;
+                let cx = r.cx();
+                let cy = r.cy();
+                let radius = sc(9);
+                if st.prefs.accent == key {
+                    let ring = radius + sc(4);
+                    stroke_round_rect(
+                        hdc,
+                        IRect::new(cx - ring, cy - ring, ring * 2, ring * 2),
+                        ring,
+                        CS6_TEXT_BRIGHT,
+                        2,
+                    );
+                } else if st.hover == SET_SWATCH0 + i as u8 {
+                    let ring = radius + sc(4);
+                    stroke_round_rect(
+                        hdc,
+                        IRect::new(cx - ring, cy - ring, ring * 2, ring * 2),
+                        ring,
+                        blend_rgb(rgb(31, 31, 36), CS6_TEXT_BRIGHT, 0.40),
+                        1,
+                    );
+                }
+                fill_circle(hdc, cx, cy, radius, col);
+            }
+
+            // Panel opacity slider
+            row_label(l.lbl_opacity, "Panel opacity");
+            let sr = l.slider;
+            let cy = sr.cy();
+            let track_h = sc(4).max(2);
+            let track = IRect::new(sr.x, cy - track_h / 2, sr.w, track_h);
+            let ratio = ((st.prefs.panel_opacity as i32 - 50) as f32 / 50.0).clamp(0.0, 1.0);
+            let kx = sr.x + (ratio * sr.w as f32).round() as i32;
+            fill_round_rect(hdc, track, track_h / 2, rgb(68, 68, 76));
+            if kx > sr.x {
+                fill_round_rect(
+                    hdc,
+                    IRect::new(sr.x, cy - track_h / 2, kx - sr.x, track_h),
+                    track_h / 2,
+                    accent(),
+                );
+            }
+            let kr = if st.hover == SET_SLIDER || st.drag_slider {
+                sc(8)
+            } else {
+                sc(7)
+            };
+            fill_circle(hdc, kx, cy, kr + sc(1), accent());
+            fill_circle(hdc, kx, cy, kr, rgb(250, 250, 252));
+            draw_text(
+                hdc,
+                l.val_opacity,
+                &format!("{}%", st.prefs.panel_opacity),
+                st.fonts.ui_small,
+                CS6_TEXT_DIM,
+                DT_RIGHT | DT_VCENTER | DT_SINGLELINE,
+            );
+
+            // Toggles
+            let draw_toggle = |hdc: HDC, r: IRect, on: bool, hov: bool, enabled: bool| {
+                if on {
+                    let fill = if hov {
+                        blend_rgb(accent(), rgb(255, 255, 255), 0.12)
+                    } else {
+                        accent()
+                    };
+                    fill_round_rect(hdc, r, r.h / 2, fill);
+                } else {
+                    let a = if !enabled {
+                        0.04
+                    } else if hov {
+                        0.14
+                    } else {
+                        0.08
+                    };
+                    fill_round_rect_alpha(hdc, r, r.h / 2, rgb(255, 255, 255), a);
+                    stroke_round_rect(
+                        hdc,
+                        r,
+                        r.h / 2,
+                        if enabled {
+                            rgb(86, 84, 96)
+                        } else {
+                            rgb(62, 61, 70)
+                        },
+                        1,
+                    );
+                }
+                let kd = r.h - sc(6);
+                let kx = if on {
+                    r.right() - sc(3) - kd
+                } else {
+                    r.x + sc(3)
+                };
+                let ky = r.y + (r.h - kd) / 2;
+                let kcol = if !enabled {
+                    rgb(110, 112, 120)
+                } else if on {
+                    rgb(24, 20, 26)
+                } else {
+                    CS6_TEXT_BRIGHT
+                };
+                fill_circle(hdc, kx + kd / 2, ky + kd / 2, kd / 2, kcol);
+            };
+
+            row_label(l.lbl_glow, "Ambient backdrop glow");
+            draw_toggle(
+                hdc,
+                l.tgl_glow,
+                st.prefs.backdrop_glow,
+                st.hover == SET_TGL_BACKDROP,
+                true,
+            );
+
+            row_label(l.lbl_lib_layout, "Library layout");
+            let group = IRect::new(
+                l.seg_tiles.x.min(l.seg_details.x) - sc(2),
+                l.seg_tiles.y.min(l.seg_details.y) - sc(2),
+                (l.seg_tiles.right().max(l.seg_details.right())
+                    - l.seg_tiles.x.min(l.seg_details.x))
+                    + sc(4),
+                l.seg_tiles.h + sc(4),
+            );
+            fill_round_rect_alpha(hdc, group, sc(10), rgb(255, 255, 255), 0.04);
+            stroke_round_rect(hdc, group, sc(10), rgb(56, 56, 62), 1);
+            for (id, label, active, rect) in [
+                (SET_SEG_TILES, "Tiles", st.prefs.library_tiles, l.seg_tiles),
+                (SET_SEG_DETAILS, "Details", !st.prefs.library_tiles, l.seg_details),
+            ] {
+                let hov = st.hover == id;
+                if active {
+                    fill_round_rect_alpha(hdc, rect, sc(8), rgb(255, 255, 255), 0.12);
+                    stroke_round_rect(hdc, rect, sc(8), rgb(78, 76, 86), 1);
+                } else if hov {
+                    fill_round_rect_alpha(hdc, rect, sc(8), rgb(255, 255, 255), 0.06);
+                }
+                draw_text(
+                    hdc,
+                    rect,
+                    label,
+                    st.fonts.ui_small,
+                    if active { CS6_TEXT_BRIGHT } else { CS6_TEXT_DIM },
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+                );
+            }
+
+            row_label(l.lbl_loop, "Loop videos");
+            draw_toggle(hdc, l.tgl_loop, st.prefs.loop_video, st.hover == SET_TGL_LOOP, true);
+
+            row_label(l.lbl_autohide, "Auto-hide controls during playback");
+            draw_toggle(
+                hdc,
+                l.tgl_autohide,
+                st.prefs.autohide_controls,
+                st.hover == SET_TGL_AUTOHIDE,
+                true,
+            );
+
+            row_label(l.lbl_trimloop, "Loop trim preview by default");
+            draw_toggle(
+                hdc,
+                l.tgl_trimloop,
+                st.prefs.trim_loop_preview,
+                st.hover == SET_TGL_TRIMLOOP,
+                true,
+            );
+
+            row_label(l.lbl_topmost, "Always on top");
+            draw_toggle(
+                hdc,
+                l.tgl_topmost,
+                st.prefs.always_on_top,
+                st.hover == SET_TGL_TOPMOST,
+                true,
+            );
+
+            row_label(l.lbl_remember, "Remember window size and position");
+            draw_toggle(
+                hdc,
+                l.tgl_remember,
+                st.prefs.remember_placement,
+                st.hover == SET_TGL_REMEMBER,
+                true,
+            );
+
+            row_label(l.lbl_updates, "Check for updates on startup");
+            draw_toggle(
+                hdc,
+                l.tgl_updates,
+                st.prefs.check_updates_startup,
+                st.hover == SET_TGL_UPDATES,
+                true,
+            );
+
+            row_label(l.lbl_thumbs, "Explorer video thumbnails (MOV, MKV…)");
+            let thumbs_enabled = st.explorer_thumbs || st.has_thumb_dll;
+            draw_toggle(
+                hdc,
+                l.tgl_thumbs,
+                st.explorer_thumbs,
+                st.hover == SET_TGL_THUMBS,
+                thumbs_enabled,
+            );
+
+            // Footer: ghost Reset on the left, accent Done on the right.
+            let rb = l.reset_btn;
+            let rhov = st.hover == SET_RESET;
+            fill_round_rect_alpha(
+                hdc,
+                rb,
+                rb.h / 2,
+                rgb(255, 255, 255),
+                if rhov { 0.10 } else { 0.05 },
+            );
+            stroke_round_rect(hdc, rb, rb.h / 2, rgb(72, 70, 80), 1);
+            draw_text(
+                hdc,
+                rb,
+                "Reset to defaults",
+                st.fonts.ui,
+                CS6_TEXT,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+            );
+            let db = l.done_btn;
+            let dhover = st.hover == SET_DONE;
+            let fill = if dhover {
+                blend_rgb(accent(), rgb(255, 255, 255), 0.14)
+            } else {
+                accent()
+            };
+            fill_round_rect(hdc, db, db.h / 2, fill);
+            draw_text(
+                hdc,
+                db,
+                "Done",
+                st.fonts.ui_bold,
+                rgb(20, 17, 22),
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+            );
+
+            EndPaint(hwnd, &ps);
+            0
+        },
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
 }
 
 // ============================================================================

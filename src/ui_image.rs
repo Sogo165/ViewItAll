@@ -613,7 +613,7 @@ impl App {
             (bar.w - self.s(20)).max(0),
             (bar.h - self.s(4)).max(0),
         );
-        draw_win11_panel(hdc, panel, self.s(16));
+        self.draw_panel(hdc, panel, self.s(14));
         if v.crop_mode {
             let hint = "Drag to select \u{00b7} Enter applies \u{00b7} Esc cancels";
             let mut first_x = i32::MAX;
@@ -700,7 +700,7 @@ impl App {
                     r,
                     &label,
                     self.fonts.ui_bold,
-                    AE_BLUE,
+                    accent(),
                     rgb(12, 18, 28),
                     hovered,
                     enabled,
@@ -714,7 +714,7 @@ impl App {
                     false,
                     hovered,
                     enabled,
-                    AE_BLUE,
+                    accent(),
                 );
             }
         }
@@ -804,7 +804,7 @@ impl App {
                         IRect::new(px - k / 2 - halo / 2, py - k / 2 - halo / 2, k + halo, k + halo),
                         rgb(0, 0, 0),
                     );
-                    fill_rect(hdc, IRect::new(px - k / 2, py - k / 2, k, k), AE_BLUE);
+                    fill_rect(hdc, IRect::new(px - k / 2, py - k / 2, k, k), accent());
                 }
                 // Live pixel-size badge inside the selection corner.
                 if let Some(c) = v.crop {
