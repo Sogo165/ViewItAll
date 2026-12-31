@@ -172,6 +172,9 @@ impl App {
                 if let Some(p) = self.player.as_mut() {
                     p.stop();
                 }
+                self.cancel_cover();
+                self.music_fade_in = None;
+                self.music_fade_scale = 1.0;
                 self.show_trim = false;
                 self.image = Some(ImageView::new(doc));
             }

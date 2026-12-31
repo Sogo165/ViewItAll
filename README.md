@@ -63,11 +63,14 @@ sudo apt install ./viewitall_<version>_amd64.deb
   - Optional **Frame Accurate** mode: cuts between keyframes while keeping the source resolution and matching its bitrate.
   - **Trim loop preview (`L`)** and an automatic resolution/bitrate check of the result with `ffprobe`.
 - **Loop video**: the loop button next to the playback controls (or `L`) repeats the video without a gap. The choice is remembered, so every video you open loops until you turn it off.
+- **Music mode**: open any audio file and ViewItAll switches to a clean square album-cover view with the track title, artist and album. Covers are read from embedded artwork or looked up online (iTunes Search API) and cached locally; tracks without a cover get a placeholder. Playback continues automatically to the next audio file in the folder, with smooth fade-in/fade-out transitions, and the dock offers Prev / Play / Next, **Shuffle** and **Stop**. Use the **Loop videos / wrap playlist** preference to wrap around at the end.
+- **Hardware media keys**: Play/Pause, Stop, Next and Prev on the keyboard work while media is loaded (the keys are passed through to other apps when ViewItAll has nothing open).
+- **Animated GIFs**: loop automatically without stopping, and the dock shows a **Stop** button that pauses at the start.
 - **Auto-update from GitHub Releases**:
   - Checks for a new release in the background at startup (or manually via **`Help` → `Check GitHub for Updates`** on Windows).
   - When there is one, you get the changelog. Windows downloads and installs the new `.msi` for you; macOS and Linux open the download page.
 - **Modern dark UI**: Windows 11 style rounded glass cards, muted mauve accent, a soft glowing backdrop, translucent top-right volume OSD, smooth hover-reveal filmstrip thumbnails, a centered Play/Pause dock with ±10 s seek buttons, and a closable `List` (playlist) and `Info` dock.
-- **Settings (`Ctrl+,` or `File` → `Settings…`)**: customize the look and behavior — accent color, panel opacity, ambient backdrop glow, default library layout (Tiles / Details), video loop, auto-hide controls during playback, loop trim preview, always on top, remembering window size/position, startup update checks, and Explorer video thumbnails. Everything defaults to the stock look and can be reset in one click.
+- **Settings (`Ctrl+,` or `File` → `Settings…`)**: customize the look and behavior — accent color, panel opacity, ambient backdrop glow, default library layout (Tiles / Details), video loop / playlist wrap, shuffle music, auto-hide controls during playback, loop trim preview, always on top, remembering window size/position, startup update checks, and Explorer video thumbnails. Everything defaults to the stock look and can be reset in one click.
 
 ---
 
@@ -82,7 +85,8 @@ sudo apt install ./viewitall_<version>_amd64.deb
 | `,` / `.` or `PgUp` / `PgDn` | Previous / next frame |
 | `B` / `I` | Set trim In |
 | `N` / `O` | Set trim Out |
-| `L` | Loop the video (with the trim bar open: loop the In-Out range) |
+| `L` | Loop the video (with the trim bar open: loop the In-Out range; in music mode: wrap playlist) |
+| Media keys | Play/Pause, Stop, Next, Prev (while media is loaded) |
 | `Ctrl+E` | Save a lossless trim |
 | `T` | Show / hide the trim bar |
 | `↑` / `↓` / Scroll | Volume +5% / -5% |

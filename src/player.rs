@@ -149,6 +149,10 @@ pub struct PlayerState {
     pub is_loaded: bool,
     pub source_path: Option<PathBuf>,
     pub title: String,
+    /// Audio metadata (music mode): embedded tags or empty.
+    pub meta_title: String,
+    pub artist: String,
+    pub album: String,
     pub paused: bool,
     pub eof_reached: bool,
     pub time_pos: f64,
@@ -174,6 +178,9 @@ impl Default for PlayerState {
             is_loaded: false,
             source_path: None,
             title: String::new(),
+            meta_title: String::new(),
+            artist: String::new(),
+            album: String::new(),
             paused: false,
             eof_reached: false,
             time_pos: 0.0,
@@ -208,6 +215,12 @@ pub struct MpvPlayer {
     wakeup_raw: *const WakeupSignal,
     pub state: PlayerState,
     looping: bool,
+    /// Smooth volume multiplier (0..=1) used for music fade in/out. The user's
+    /// volume stays in `state.volume`; mpv gets `state.volume * cbrt(volume_scale)`.
+    volume_scale: f64,
+    /// Last volume value we wrote to mpv, so our own property echoes are never
+    /// mistaken for a user volume change.
+    last_volume_written: f64,
     destroyed: bool,
 }
 
@@ -281,6 +294,7 @@ impl MpvPlayer {
         let _ = api.set_option_str(handle, "hr-seek", "yes");
         let _ = api.set_option_str(handle, "hr-seek-framedrop", "yes");
         let _ = api.set_option_str(handle, "volume-max", "200");
+        let _ = api.set_option_str(handle, "audio-display", "embedded-first");
         let _ = api.set_option_str(handle, "screenshot-format", "png");
         let _ = api.set_option_str(handle, "screenshot-png-compression", "6");
 
@@ -318,6 +332,8 @@ impl MpvPlayer {
             wakeup_raw,
             state: PlayerState::default(),
             looping: false,
+            volume_scale: 1.0,
+            last_volume_written: 100.0,
             destroyed: false,
         })
     }
@@ -333,6 +349,9 @@ impl MpvPlayer {
         self.state.eof_reached = false;
         self.state.time_pos = 0.0;
         self.state.paused = false;
+        self.state.meta_title.clear();
+        self.state.artist.clear();
+        self.state.album.clear();
 
         let _ = self.api.set_property_flag(self.handle, "pause", false);
         if let Err(e) = self.api.command_async(self.handle, &["loadfile", &uri, "replace"]) {
@@ -372,6 +391,10 @@ impl MpvPlayer {
         self.state.time_pos = 0.0;
         self.state.duration = 0.0;
         self.state.eof_reached = false;
+        self.state.meta_title.clear();
+        self.state.artist.clear();
+        self.state.album.clear();
+        self.restore_volume();
     }
 
     pub fn toggle_pause(&mut self) {
@@ -446,11 +469,50 @@ impl MpvPlayer {
 
     pub fn set_volume(&mut self, vol: f64) {
         let clamped = vol.clamp(0.0, 200.0);
-        if self.api.set_property_f64(self.handle, "volume", clamped).is_ok() {
+        let effective = (clamped * self.fade_gain()).clamp(0.0, 200.0);
+        if self.api.set_property_f64(self.handle, "volume", effective).is_ok() {
+            self.last_volume_written = effective;
             self.state.volume = clamped;
             if clamped > 0.0 && self.state.muted {
                 self.set_mute(false);
             }
+        }
+    }
+
+    /// mpv maps `volume` cubically to gain, so use cbrt(scale) to make the
+    /// fade linear in actual loudness.
+    fn fade_gain(&self) -> f64 {
+        if self.volume_scale >= 1.0 {
+            1.0
+        } else {
+            self.volume_scale.cbrt()
+        }
+    }
+
+    /// Smooth fade multiplier for music transitions (0 = silent, 1 = normal).
+    /// Does not change the user's stored volume.
+    pub fn set_fade_scale(&mut self, scale: f64) {
+        let s = scale.clamp(0.0, 1.0);
+        if (s - self.volume_scale).abs() < 0.0005 {
+            return;
+        }
+        self.volume_scale = s;
+        let effective = (self.state.volume * self.fade_gain()).clamp(0.0, 200.0);
+        self.last_volume_written = effective;
+        let _ = self.api.set_property_f64(self.handle, "volume", effective);
+    }
+
+    /// Clear any fade and restore the user's full volume immediately.
+    pub fn reset_fade(&mut self) {
+        self.restore_volume();
+    }
+
+    fn restore_volume(&mut self) {
+        if (self.volume_scale - 1.0).abs() > 0.0005 {
+            self.volume_scale = 1.0;
+            let effective = self.state.volume.clamp(0.0, 200.0);
+            self.last_volume_written = effective;
+            let _ = self.api.set_property_f64(self.handle, "volume", effective);
         }
     }
 
@@ -654,7 +716,13 @@ impl MpvPlayer {
             ("volume", MPV_FORMAT_DOUBLE) => {
                 // The volume slider repaints only its own small area; never
                 // trigger a full layout recompute for every wheel tick.
-                self.state.volume = unsafe { *(data as *const f64) };
+                // Ignore echoes of our own writes (including fade steps) so the
+                // slider keeps showing the user's volume and never erodes.
+                let v = unsafe { *(data as *const f64) };
+                if (v - self.last_volume_written).abs() > 0.05 {
+                    self.state.volume = v.clamp(0.0, 200.0);
+                    self.last_volume_written = v.clamp(0.0, 200.0);
+                }
             }
             ("mute", MPV_FORMAT_FLAG) => {
                 self.state.muted = unsafe { *(data as *const c_int) } != 0;
@@ -685,6 +753,30 @@ impl MpvPlayer {
                 self.state.title = t;
             }
         }
+        // Read embedded audio tags (title / artist / album) case-insensitively.
+        let mut md: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+        if let Some(json) = self.api.get_property_str(self.handle, "metadata") {
+            if let Ok(map) =
+                serde_json::from_str::<std::collections::HashMap<String, serde_json::Value>>(&json)
+            {
+                for (k, v) in map {
+                    if let Some(s) = v.as_str() {
+                        let val = s.trim();
+                        if !val.is_empty() {
+                            md.insert(k.to_ascii_lowercase(), val.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        self.state.meta_title = md.get("title").cloned().unwrap_or_default();
+        self.state.artist = md
+            .get("artist")
+            .or_else(|| md.get("album_artist"))
+            .or_else(|| md.get("albumartist"))
+            .cloned()
+            .unwrap_or_default();
+        self.state.album = md.get("album").cloned().unwrap_or_default();
         let info = &mut self.state.media_info;
         info.width = self
             .api

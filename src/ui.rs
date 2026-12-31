@@ -13,7 +13,7 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicPtr, Ordering};
+use std::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Instant;
 use windows_sys::Win32::Foundation::*;
@@ -57,6 +57,8 @@ const WM_APP_UPDATE_WAKEUP: u32 = WM_APP + 3;
 const WM_APP_OPEN_INITIAL: u32 = WM_APP + 4;
 const WM_APP_PREVIEW_WAKEUP: u32 = WM_APP + 5;
 const WM_APP_THUMB_WAKEUP: u32 = WM_APP + 6;
+const WM_APP_MEDIA: u32 = WM_APP + 7;
+const WM_APP_COVER_WAKEUP: u32 = WM_APP + 8;
 const PREVIEW_W: i32 = 192;
 const PREVIEW_H: i32 = 108;
 const PREVIEW_MAX_INFLIGHT: usize = 3;
@@ -69,6 +71,11 @@ const FILM_PREFETCH_INFLIGHT: usize = 6;
 const FILM_PREFETCH_RING: usize = 10;
 /// DIB shared with the borderless preview popup window (single UI thread).
 static PREVIEW_DIB: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+/// Main window handle + global media-key hook (low-level keyboard hook).
+static MAIN_HWND: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+static KEYBOARD_HOOK: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+static LAST_MEDIA_VK: AtomicU32 = AtomicU32::new(0);
+static LAST_MEDIA_TICK: AtomicU64 = AtomicU64::new(0);
 
 const TIMER_HUD: usize = 1;
 /// Fast (~60 fps) timer that only runs while the filmstrip or the nav-button
@@ -98,6 +105,9 @@ const MEDIA_EXTENSIONS: &[&str] = &[
     "mp4", "mkv", "avi", "mov", "webm", "flv", "wmv", "m4v", "ts", "m2ts", "mts", "mpg", "mpeg",
     "3gp", "gif", "ogv", "vob", "asf", "rmvb", "divx", "f4v", "mp3", "flac", "wav", "ogg", "opus", "aac",
     "m4a", "wma", "alac", "aiff",
+];
+const AUDIO_EXTENSIONS: &[&str] = &[
+    "mp3", "flac", "wav", "ogg", "opus", "aac", "m4a", "wma", "alac", "aiff",
 ];
 const VIDEO_THUMB_EXTENSIONS: &[&str] = &[
     "mp4", "mkv", "avi", "mov", "webm", "flv", "wmv", "m4v", "ts", "m2ts", "mts", "mpg", "mpeg",
@@ -171,6 +181,8 @@ enum HitId {
     SpeedMenu,
     AudioMenu,
     SubMenu,
+    StopPlayback,
+    Shuffle,
     TrimToggle,
     // Trim bar
     TrimIn,
@@ -531,6 +543,32 @@ pub struct App {
     pending_initial: Option<PathBuf>,
     last_title: String,
     layout: LayoutCache,
+
+    // Music mode: album cover (extracted from tags or downloaded online)
+    cover_tx: Sender<CoverMsg>,
+    cover_rx: Receiver<CoverMsg>,
+    cover_gen: u64,
+    cover_target: Option<PathBuf>,
+    cover_inflight: Option<(PathBuf, u64)>,
+    cover_dib: Option<(HBITMAP, i32, i32)>,
+    cover_failed: bool,
+    cover_epoch: Arc<AtomicU64>,
+    // Music mode: shuffle + smooth fade between tracks
+    shuffle: bool,
+    shuffle_bag: Vec<usize>,
+    shuffle_history: Vec<usize>,
+    shuffle_primed: bool,
+    music_fade_in: Option<Instant>,
+    music_fade_scale: f32,
+}
+
+struct CoverMsg {
+    path: PathBuf,
+    req_id: u64,
+    w: i32,
+    h: i32,
+    bgra: Vec<u8>,
+    ok: bool,
 }
 
 /// Calm Mica-like window backdrop: deep neutral vertical gradient with two
@@ -645,6 +683,24 @@ impl App {
             .as_ref()
             .map(|p| &p.state)
             .unwrap_or(&self.idle_state)
+    }
+
+    /// True while an audio file is the current media (music screen mode).
+    fn is_music_mode(&self) -> bool {
+        self.image.is_none()
+            && self
+                .current_path()
+                .is_some_and(|p| is_audio_file(&p))
+    }
+
+    /// True while an animated GIF is the current media.
+    fn is_gif_mode(&self) -> bool {
+        self.image.is_none()
+            && self.current_path().is_some_and(|p| is_gif_file(&p))
+    }
+
+    fn trim_allowed(&self) -> bool {
+        !self.is_music_mode() && !self.is_gif_mode()
     }
 
     /// True while the filmstrip drawer is sliding open / closed.
@@ -867,6 +923,10 @@ impl App {
             HitId::ListClear => "Clear playlist",
             HitId::ListAutoNext => "Auto-play next file",
             HitId::PlayPause => "Play / Pause (Space)",
+            HitId::Prev => "Previous",
+            HitId::Next => "Next",
+            HitId::StopPlayback => "Stop",
+            HitId::Shuffle => "Shuffle music",
             HitId::SeekBack => "Back 10 seconds",
             HitId::SeekFwd => "Forward 10 seconds",
             HitId::Mute => "Mute (M)",
@@ -1114,7 +1174,9 @@ impl App {
     }
 
     fn update_video_hwnd_bounds(&self) {
-        let loaded = self.state().is_loaded && !self.library_view;
+        // The music screen is painted by the main window; libmpv's child
+        // window stays hidden so it never covers the album cover.
+        let loaded = self.state().is_loaded && !self.library_view && !self.is_music_mode();
         unsafe {
             if loaded && self.layout.video_rect.w > 0 && self.layout.video_rect.h > 0 {
                 let r = self.layout.video_rect;
@@ -1144,6 +1206,7 @@ impl App {
             } else if files.len() > 1 {
                 self.clear_filmstrip_cache();
                 self.playlist = files;
+                self.reset_shuffle_queue();
                 self.playlist_index = Some(0);
                 if let Some(first) = self.playlist.first().cloned() {
                     self.play_path_only(first);
@@ -1239,14 +1302,31 @@ impl App {
             return;
         }
         self.image = None;
+        if let Some(i) = self.playlist_index {
+            self.shuffle_bag.retain(|&x| x != i);
+        }
         if !self.ensure_player() {
             return;
         }
+        self.cancel_cover();
         self.eof_handled = false;
         self.trim_loop_preview = false;
         self.trim_start = 0.0;
         self.trim_end = 0.0;
+        let music_file = is_audio_file(&path);
+        if music_file || is_gif_file(&path) {
+            self.show_trim = false;
+        }
+        self.music_fade_in = None;
         if let Some(p) = self.player.as_mut() {
+            if music_file {
+                // Start silent; fade in once the track is actually loaded.
+                p.set_fade_scale(0.0);
+                self.music_fade_scale = 0.0;
+            } else {
+                p.reset_fade();
+                self.music_fade_scale = 1.0;
+            }
             p.load_file(&path);
         }
         self.sync_loop();
@@ -1270,11 +1350,16 @@ impl App {
         if !self.ensure_player() {
             return;
         }
+        self.cancel_cover();
+        self.show_trim = false;
+        self.music_fade_in = None;
         self.eof_handled = false;
         self.trim_loop_preview = false;
         self.trim_start = 0.0;
         self.trim_end = 0.0;
         if let Some(p) = self.player.as_mut() {
+            p.reset_fade();
+            self.music_fade_scale = 1.0;
             p.load_url(trimmed);
         }
         self.sync_loop();
@@ -1318,10 +1403,15 @@ impl App {
         let idx = items.iter().position(|p| p == target);
         self.clear_filmstrip_cache();
         self.playlist = items;
+        self.reset_shuffle_queue();
         self.playlist_index = idx;
     }
 
     fn play_next(&mut self) {
+        if self.is_music_mode() {
+            self.advance_music(true, false);
+            return;
+        }
         if let Some(i) = self.playlist_index {
             if i + 1 < self.playlist.len() {
                 self.playlist_index = Some(i + 1);
@@ -1333,6 +1423,10 @@ impl App {
     }
 
     fn play_prev(&mut self) {
+        if self.is_music_mode() {
+            self.advance_music(false, false);
+            return;
+        }
         if let Some(i) = self.playlist_index {
             if i > 0 {
                 self.playlist_index = Some(i - 1);
@@ -2109,6 +2203,7 @@ impl App {
         self.set_library_view(false);
         self.clear_filmstrip_cache();
         self.playlist = items;
+        self.reset_shuffle_queue();
         self.playlist_index = Some(idx);
         self.play_path_only(path);
         self.sync_filmstrip_scroll();
@@ -2663,6 +2758,9 @@ impl App {
             .clamp(0.001, 0.05);
         self.last_anim_tick = now;
 
+        // --- music fade envelope (fade in + fade out near EOF)
+        self.update_music_fade(now);
+
         // --- smooth fullscreen tween: interpolate the outer window rect
         let mut fs_busy = false;
         if let Some(fa) = self.fs_anim {
@@ -2933,6 +3031,7 @@ impl App {
         let toast_busy = (self.toast_alpha - toast_target).abs() > 0.001;
         let nav_busy = (self.nav_glow_left - self.nav_target_left).abs() > 0.001
             || (self.nav_glow_right - self.nav_target_right).abs() > 0.001;
+        let music_busy = self.music_fade_busy();
         if !fs_busy
             && !film_busy
             && !scroll_busy
@@ -2943,6 +3042,7 @@ impl App {
             && !osd_busy
             && !toast_busy
             && !nav_busy
+            && !music_busy
         {
             self.anim_timer_on = false;
             unsafe {
@@ -3076,9 +3176,23 @@ impl App {
     fn toggle_play(&mut self) {
         self.pending_video_pause_at = None;
         let mut playing = None;
+        let music = self.is_music_mode();
+        let mut restart_fade = false;
         if let Some(p) = self.player.as_mut() {
+            let was_paused = p.state.paused;
+            let at_eof = p.state.eof_reached && p.state.paused;
             p.toggle_pause();
+            if music && was_paused && !p.state.paused && (at_eof || p.state.time_pos < 0.5) {
+                restart_fade = true;
+            }
+            if at_eof && !p.state.paused {
+                p.state.eof_reached = false;
+                self.eof_handled = false;
+            }
             playing = Some(!p.state.paused);
+        }
+        if restart_fade {
+            self.start_music_fade_in();
         }
         if let Some(playing) = playing {
             self.show_play_indicator(playing);
@@ -3093,8 +3207,326 @@ impl App {
             p.seek_absolute(0.0);
             p.set_pause(false);
         }
+        if self.is_music_mode() {
+            self.start_music_fade_in();
+        }
         self.last_interaction = Instant::now();
         self.invalidate_rect(self.layout.bottom_dock);
+    }
+
+    /// Stop playback (GIF / music Stop button + media Stop key): pause at the
+    /// start of the file so Play starts again from the beginning.
+    fn stop_playback(&mut self) {
+        self.hide_end_overlay();
+        self.eof_handled = false;
+        let music = self.is_music_mode();
+        if let Some(p) = self.player.as_mut() {
+            p.seek_absolute(0.0);
+            p.set_pause(true);
+            p.state.eof_reached = false;
+            if music {
+                p.set_fade_scale(1.0);
+            }
+        }
+        if music {
+            self.music_fade_in = None;
+            self.music_fade_scale = 1.0;
+        }
+        self.invalidate_rect(self.layout.bottom_dock);
+    }
+
+    fn reset_shuffle_queue(&mut self) {
+        self.shuffle_bag.clear();
+        self.shuffle_history.clear();
+        self.shuffle_primed = false;
+    }
+
+    fn toggle_shuffle(&mut self) {
+        self.shuffle = !self.shuffle;
+        self.reset_shuffle_queue();
+        crate::settings::modify(|p| p.shuffle = self.shuffle);
+        self.show_toast(if self.shuffle {
+            "Shuffle: ON"
+        } else {
+            "Shuffle: OFF"
+        });
+        self.invalidate_rect(self.layout.bottom_dock);
+    }
+
+    fn start_music_fade_in(&mut self) {
+        self.music_fade_in = Some(Instant::now());
+        self.music_fade_scale = 0.0;
+        if let Some(p) = self.player.as_mut() {
+            p.set_fade_scale(0.0);
+        }
+        self.ensure_anim_timer();
+    }
+
+    /// Apply the music fade envelope (fade in on start, fade out near EOF).
+    fn update_music_fade(&mut self, now: Instant) {
+        if !self.is_music_mode() {
+            return;
+        }
+        let (loaded, paused, duration, time_pos) = {
+            let Some(p) = self.player.as_ref() else {
+                return;
+            };
+            (
+                p.state.is_loaded,
+                p.state.paused,
+                p.state.duration,
+                p.state.time_pos,
+            )
+        };
+        if !loaded {
+            return;
+        }
+        let mut scale = 1.0f32;
+        if let Some(start) = self.music_fade_in {
+            let t = (now.duration_since(start).as_secs_f32() / 0.55).clamp(0.0, 1.0);
+            if t >= 1.0 {
+                self.music_fade_in = None;
+            } else {
+                scale = t * t * (3.0 - 2.0 * t);
+            }
+        }
+        let remaining = duration - time_pos;
+        if !paused && duration > 1.2 && remaining > 0.0 && remaining < 0.55 {
+            let f = (remaining as f32 / 0.55).clamp(0.0, 1.0);
+            scale = scale.min(f * f * (3.0 - 2.0 * f));
+        }
+        let diff = (scale - self.music_fade_scale).abs();
+        if diff > 0.001 || (scale >= 0.9999 && self.music_fade_scale < 0.9999) {
+            self.music_fade_scale = scale;
+            if let Some(p) = self.player.as_mut() {
+                p.set_fade_scale(scale as f64);
+            }
+        }
+    }
+
+    fn music_fade_busy(&self) -> bool {
+        if !self.is_music_mode() {
+            return false;
+        }
+        if self.music_fade_in.is_some() {
+            return true;
+        }
+        let Some(p) = self.player.as_ref() else {
+            return false;
+        };
+        let st = &p.state;
+        st.is_loaded
+            && !st.paused
+            && !st.eof_reached
+            && st.duration > 1.2
+            && st.duration - st.time_pos < 0.62
+    }
+
+    /// Media keys (hardware Play/Pause, Stop, Next, Prev) and WM_APPCOMMAND.
+    /// Returns true when the command actually did something.
+    fn handle_media_key(&mut self, cmd: u32) -> bool {
+        let resume_start = |app: &mut App| -> bool {
+            if app.image.is_none() && !app.library_view {
+                if let Some(path) = app.playlist_index.and_then(|i| app.playlist.get(i).cloned()) {
+                    app.play_path_only(path);
+                    return true;
+                }
+            }
+            false
+        };
+        match cmd {
+            1 => {
+                if self.state().is_loaded {
+                    self.toggle_play();
+                    true
+                } else {
+                    resume_start(self)
+                }
+            }
+            2 => {
+                if self.state().is_loaded {
+                    self.stop_playback();
+                    true
+                } else {
+                    false
+                }
+            }
+            3 => {
+                if self.state().is_loaded {
+                    self.play_next();
+                    true
+                } else {
+                    false
+                }
+            }
+            4 => {
+                if self.state().is_loaded {
+                    self.play_prev();
+                    true
+                } else {
+                    false
+                }
+            }
+            5 => {
+                // APPCOMMAND_MEDIA_PLAY
+                if self.state().is_loaded {
+                    if self.state().paused {
+                        self.toggle_play();
+                    }
+                    true
+                } else {
+                    resume_start(self)
+                }
+            }
+            6 => {
+                // APPCOMMAND_MEDIA_PAUSE
+                if self.state().is_loaded {
+                    if !self.state().paused {
+                        self.toggle_play();
+                    }
+                    true
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        }
+    }
+
+    fn find_audio_step(&self, cur: usize, forward: bool, wrap: bool) -> Option<usize> {
+        let n = self.playlist.len();
+        if n == 0 {
+            return None;
+        }
+        if forward {
+            for i in (cur + 1)..n {
+                if is_audio_file(&self.playlist[i]) {
+                    return Some(i);
+                }
+            }
+            if wrap {
+                for i in 0..cur {
+                    if is_audio_file(&self.playlist[i]) {
+                        return Some(i);
+                    }
+                }
+            }
+        } else {
+            let mut i = cur;
+            while i > 0 {
+                i -= 1;
+                if is_audio_file(&self.playlist[i]) {
+                    return Some(i);
+                }
+            }
+            if wrap {
+                for i in ((cur + 1)..n).rev() {
+                    if is_audio_file(&self.playlist[i]) {
+                        return Some(i);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn shuffle_order(items: &[usize]) -> Vec<usize> {
+        let mut v = items.to_vec();
+        if v.len() < 2 {
+            return v;
+        }
+        use std::hash::{Hash, Hasher};
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        nanos.hash(&mut h);
+        std::process::id().hash(&mut h);
+        let mut s = h.finish() | 1;
+        for i in (1..v.len()).rev() {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            let j = (s as usize) % (i + 1);
+            v.swap(i, j);
+        }
+        v
+    }
+
+    /// Step to the next / previous audio file in the playlist (music mode).
+    fn advance_music(&mut self, forward: bool, auto: bool) -> bool {
+        let Some(cur) = self.playlist_index else {
+            return false;
+        };
+        if cur >= self.playlist.len() {
+            return false;
+        }
+        let audio_indices: Vec<usize> = self
+            .playlist
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| is_audio_file(p))
+            .map(|(i, _)| i)
+            .collect();
+        let mut next: Option<usize> = None;
+        if self.shuffle {
+            self.shuffle_bag.retain(|&x| {
+                x != cur && x < self.playlist.len() && is_audio_file(&self.playlist[x])
+            });
+            if forward {
+                // Refill the shuffled bag on the first step, when wrapping is
+                // enabled, or when the user explicitly presses Next.
+                if self.shuffle_bag.is_empty()
+                    && (!self.shuffle_primed || self.loop_video || !auto)
+                {
+                    self.shuffle_bag = Self::shuffle_order(&audio_indices);
+                    self.shuffle_bag.retain(|&x| x != cur);
+                    self.shuffle_primed = true;
+                }
+                next = self.shuffle_bag.pop();
+            } else {
+                while let Some(prev) = self.shuffle_history.pop() {
+                    if prev != cur
+                        && prev < self.playlist.len()
+                        && is_audio_file(&self.playlist[prev])
+                    {
+                        next = Some(prev);
+                        break;
+                    }
+                }
+                if next.is_none() {
+                    next = self.find_audio_step(cur, false, self.loop_video);
+                }
+            }
+        } else {
+            next = self.find_audio_step(cur, forward, self.loop_video);
+        }
+        if next.is_none() && auto && self.loop_video && is_audio_file(&self.playlist[cur]) {
+            next = Some(cur);
+        }
+        if let Some(i) = next {
+            let prev = cur;
+            self.playlist_index = Some(i);
+            let path = self.playlist[i].clone();
+            self.play_path_only(path);
+            if self.shuffle {
+                if forward {
+                    self.shuffle_history.push(prev);
+                } else {
+                    self.shuffle_bag.push(prev);
+                    self.shuffle_primed = true;
+                }
+            }
+            // Guard against repeated EOF events while the new file is loading.
+            if auto {
+                self.eof_handled = true;
+            }
+            self.sync_filmstrip_scroll();
+            true
+        } else {
+            false
+        }
     }
 
     fn paint_volume_osd(&self, hdc: HDC) {
@@ -3510,6 +3942,103 @@ impl App {
                 if r.w > 0 && r.h > 0 {
                     self.invalidate_rect(r);
                 }
+            }
+        }
+    }
+
+    fn clear_cover_dib(&mut self) {
+        if let Some((hbmp, _, _)) = self.cover_dib.take() {
+            evict_round_image_cache(hbmp);
+            unsafe {
+                DeleteObject(hbmp);
+            }
+        }
+    }
+
+    /// Drop the current cover and invalidate any in-flight worker result.
+    pub(super) fn cancel_cover(&mut self) {
+        self.clear_cover_dib();
+        self.cover_target = None;
+        self.cover_inflight = None;
+        self.cover_failed = false;
+        self.cover_gen = self.cover_gen.wrapping_add(1);
+        self.cover_epoch.store(self.cover_gen, Ordering::SeqCst);
+    }
+
+    fn request_music_cover(&mut self, path: &Path) {
+        if self.cover_target.as_deref() == Some(path)
+            && (self.cover_dib.is_some()
+                || self.cover_inflight.is_some()
+                || self.cover_failed)
+        {
+            return;
+        }
+        self.clear_cover_dib();
+        self.cover_failed = false;
+        self.cover_gen = self.cover_gen.wrapping_add(1);
+        let req_id = self.cover_gen;
+        self.cover_epoch.store(req_id, Ordering::SeqCst);
+        let (artist, album, title, has_embedded) = {
+            let st = self.state();
+            (
+                st.artist.clone(),
+                st.album.clone(),
+                st.meta_title.clone(),
+                st.tracks.iter().any(|t| t.track_type == "video"),
+            )
+        };
+        self.cover_target = Some(path.to_path_buf());
+        self.cover_inflight = Some((path.to_path_buf(), req_id));
+        spawn_cover_worker(
+            self.hwnd as isize,
+            self.cover_tx.clone(),
+            self.cover_epoch.clone(),
+            path.to_path_buf(),
+            req_id,
+            artist,
+            album,
+            title,
+            has_embedded,
+        );
+    }
+
+    fn handle_cover_wakeup(&mut self) {
+        let mut processed = 0u32;
+        while processed < 4 {
+            let Ok(msg) = self.cover_rx.try_recv() else {
+                break;
+            };
+            processed += 1;
+            if msg.req_id != self.cover_gen {
+                continue;
+            }
+            if self
+                .cover_inflight
+                .as_ref()
+                .is_some_and(|(p, g)| p == &msg.path && *g == msg.req_id)
+            {
+                self.cover_inflight = None;
+            }
+            if self.cover_target.as_deref() != Some(msg.path.as_path()) {
+                continue;
+            }
+            self.clear_cover_dib();
+            if msg.ok && msg.w > 0 && msg.h > 0 {
+                let hbmp = create_preview_dib(&msg.bgra, msg.w, msg.h);
+                if !hbmp.is_null() {
+                    self.cover_dib = Some((hbmp, msg.w, msg.h));
+                    self.cover_failed = false;
+                } else {
+                    self.cover_failed = true;
+                }
+            } else {
+                self.cover_failed = true;
+            }
+            self.invalidate_rect(self.layout.video_rect);
+        }
+        if processed >= 4 {
+            unsafe {
+                PostMessageW(self.hwnd, WM_APP_COVER_WAKEUP, 0, 0);
             }
         }
     }
@@ -4090,7 +4619,7 @@ impl App {
     }
 
     fn trigger_trim_export(&mut self) {
-        if self.trimmer.is_running() {
+        if self.trimmer.is_running() || !self.trim_allowed() {
             return;
         }
         let Some(p) = self.player.as_ref() else {
@@ -4585,22 +5114,50 @@ impl App {
     }
 
     fn handle_mpv_wakeup(&mut self) {
-        let Some(p) = self.player.as_mut() else {
-            return;
+        let (poll, loaded, duration, paused, eof_reached, time_pos) = {
+            let Some(p) = self.player.as_mut() else {
+                return;
+            };
+            let poll = p.poll_events();
+            if self.image.is_some() {
+                // Ignore leftover events from the previous video
+                p.state.is_loaded = false;
+                return;
+            }
+            let loaded = p.state.is_loaded;
+            let duration = p.state.duration;
+            let paused = p.state.paused;
+            let eof_reached = p.state.eof_reached;
+            let time_pos = p.state.time_pos;
+            // Loop Work Area preview
+            if !poll.newly_loaded
+                && self.trim_loop_preview
+                && loaded
+                && !paused
+                && self.trim_end > self.trim_start + 0.1
+                && (time_pos >= self.trim_end || time_pos < self.trim_start - 0.5)
+            {
+                p.seek_absolute(self.trim_start);
+            }
+            (poll, loaded, duration, paused, eof_reached, time_pos)
         };
-        let poll = p.poll_events();
-        if self.image.is_some() {
-            // Ignore leftover events from the previous video
-            p.state.is_loaded = false;
-            return;
-        }
+        let _ = paused;
+        let _ = time_pos;
 
         if poll.newly_loaded {
             self.trim_start = 0.0;
-            self.trim_end = p.state.duration;
+            self.trim_end = duration;
             self.eof_handled = false;
             self.hide_timeline_preview();
             self.hide_end_overlay();
+            if self.is_music_mode() {
+                self.music_fade_scale = 0.0;
+                self.music_fade_in = Some(Instant::now());
+                if let Some(path) = self.current_path() {
+                    self.request_music_cover(&path);
+                }
+                self.ensure_anim_timer();
+            }
             self.recompute_layout();
             self.update_video_hwnd_bounds();
             self.sync_window_title();
@@ -4626,30 +5183,39 @@ impl App {
             return;
         }
 
-        if p.state.is_loaded && p.state.duration > 0.0 && self.trim_end <= 0.0 {
-            self.trim_end = p.state.duration;
+        if loaded && duration > 0.0 && self.trim_end <= 0.0 {
+            self.trim_end = duration;
         }
 
-        // Loop Work Area preview
-        if self.trim_loop_preview
-            && p.state.is_loaded
-            && !p.state.paused
-            && self.trim_end > self.trim_start + 0.1
-        {
-            if p.state.time_pos >= self.trim_end || p.state.time_pos < self.trim_start - 0.5 {
-                p.seek_absolute(self.trim_start);
-            }
-        }
-
-        // End of video: stop and offer Replay / Next instead of auto-advancing.
-        if !self.trim_loop_preview
-            && p.state.is_loaded
-            && p.state.eof_reached
-            && !self.eof_handled
-        {
+        // End of media. GIFs loop automatically; music advances to the next
+        // track in the playlist; videos stop on the Replay / Next overlay.
+        if !self.trim_loop_preview && loaded && eof_reached && !self.eof_handled {
             self.eof_handled = true;
+            if self.is_gif_mode() {
+                if let Some(p) = self.player.as_mut() {
+                    p.seek_absolute(0.0);
+                    p.set_pause(false);
+                }
+                // If the fallback restart ever runs, keep handling future EOFs.
+                self.eof_handled = false;
+                return;
+            }
+            if self.is_music_mode() {
+                if self.auto_advance {
+                    self.advance_music(true, true);
+                }
+                return;
+            }
             self.show_end_overlay();
             return;
+        }
+
+        if self.is_music_mode() && loaded {
+            let now = Instant::now();
+            self.update_music_fade(now);
+            if self.music_fade_busy() {
+                self.ensure_anim_timer();
+            }
         }
 
         if poll.ui_changed {
@@ -4763,6 +5329,7 @@ impl App {
             && show_chrome
             && (self.image.is_some() || loaded)
             && self.playlist.len() > 1
+            && !self.is_music_mode()
         {
             let area = l.video_rect;
             let d = self.s(48);
@@ -4939,7 +5506,9 @@ impl App {
                     (l.timeline.bottom() - l.ruler.bottom()).max(6),
                 );
             }
-            l.hits.push((l.timeline, HitId::Timeline));
+            if !self.is_gif_mode() {
+                l.hits.push((l.timeline, HitId::Timeline));
+            }
             y += tl_h + self.s(2);
 
             // Row 2: floating control pill with Play/Pause centred in the
@@ -4954,22 +5523,34 @@ impl App {
             let side_gap = self.s(7);
             let group_gap = self.s(12);
             let pad = self.s(8);
-            let has_audio = self
-                .state()
-                .tracks
-                .iter()
-                .filter(|t| t.track_type == "audio")
-                .count()
-                > 1;
+            let music_mode = self.is_music_mode();
+            let gif_mode = self.is_gif_mode();
+            let has_audio = !music_mode
+                && !gif_mode
+                && self
+                    .state()
+                    .tracks
+                    .iter()
+                    .filter(|t| t.track_type == "audio")
+                    .count()
+                    > 1;
             let time_w = self.s(84);
             let mute_w = self.s(26);
             let vol_w = self.s(68);
             let speed_w = self.s(42);
             let audio_w = if has_audio { self.s(34) } else { 0 };
-            let cc_w = self.s(34);
-            let trim_w = self.s(56);
+            let cc_w = if music_mode || gif_mode { 0 } else { self.s(34) };
+            let trim_w = if music_mode || gif_mode { 0 } else { self.s(56) };
+            let stop_w = if music_mode || gif_mode { self.s(56) } else { 0 };
+            let shuffle_w = if music_mode { self.s(64) } else { 0 };
             let left_extent = time_w + g + mute_w + g + vol_w + g + speed_w;
-            let right_extent = if has_audio { audio_w + g } else { 0 } + cc_w + g + trim_w;
+            let right_extent = if music_mode {
+                shuffle_w + g + stop_w
+            } else if gif_mode {
+                stop_w
+            } else {
+                (if has_audio { audio_w + g } else { 0 }) + cc_w + g + trim_w
+            };
             let half_w = left_extent.max(right_extent);
             let center_w = seek_d * 2 + play_d + side_gap * 2;
             let pill_w = (pad * 2 + half_w * 2 + center_w + group_gap * 2)
@@ -4980,15 +5561,21 @@ impl App {
             let cy = pill.y + (pill.h - row_h) / 2;
             let cx = pill.x + pill.w / 2;
 
-            // Centre group: [ -10s ] [ Play/Pause ] [ +10s ]
+            // Centre group: [ -10s ] [ Play/Pause ] [ +10s ] (music: Prev / Play / Next)
             let py = pill.y + (pill.h - play_d) / 2;
             let play_r = IRect::new(cx - play_d / 2, py, play_d, play_d);
             let sy = pill.y + (pill.h - seek_d) / 2;
-            let seek_back_r = IRect::new(play_r.x - side_gap - seek_d, sy, seek_d, seek_d);
-            let seek_fwd_r = IRect::new(play_r.right() + side_gap, sy, seek_d, seek_d);
-            l.hits.push((seek_back_r, HitId::SeekBack));
-            l.hits.push((play_r, HitId::PlayPause));
-            l.hits.push((seek_fwd_r, HitId::SeekFwd));
+            let left_c = IRect::new(play_r.x - side_gap - seek_d, sy, seek_d, seek_d);
+            let right_c = IRect::new(play_r.right() + side_gap, sy, seek_d, seek_d);
+            if music_mode || gif_mode {
+                l.hits.push((left_c, HitId::Prev));
+                l.hits.push((play_r, HitId::PlayPause));
+                l.hits.push((right_c, HitId::Next));
+            } else {
+                l.hits.push((left_c, HitId::SeekBack));
+                l.hits.push((play_r, HitId::PlayPause));
+                l.hits.push((right_c, HitId::SeekFwd));
+            }
 
             // Left group: time / mute / volume / speed
             let mut x = pill.x + pad;
@@ -5003,18 +5590,31 @@ impl App {
             l.hits
                 .push((IRect::new(x, cy, speed_w, row_h), HitId::SpeedMenu));
 
-            // Right group (right-aligned in the pill): audio / CC / Trim
+            // Right group (right-aligned in the pill)
             let mut rx = pill.right() - pad;
-            rx -= trim_w;
-            l.hits
-                .push((IRect::new(rx, cy, trim_w, row_h), HitId::TrimToggle));
-            rx -= cc_w + g;
-            l.hits
-                .push((IRect::new(rx, cy, cc_w, row_h), HitId::SubMenu));
-            if has_audio {
-                rx -= audio_w;
+            if music_mode {
+                rx -= stop_w;
                 l.hits
-                    .push((IRect::new(rx, cy, audio_w, row_h), HitId::AudioMenu));
+                    .push((IRect::new(rx, cy, stop_w, row_h), HitId::StopPlayback));
+                rx -= shuffle_w + g;
+                l.hits
+                    .push((IRect::new(rx, cy, shuffle_w, row_h), HitId::Shuffle));
+            } else if gif_mode {
+                rx -= stop_w;
+                l.hits
+                    .push((IRect::new(rx, cy, stop_w, row_h), HitId::StopPlayback));
+            } else {
+                rx -= trim_w;
+                l.hits
+                    .push((IRect::new(rx, cy, trim_w, row_h), HitId::TrimToggle));
+                rx -= cc_w + g;
+                l.hits
+                    .push((IRect::new(rx, cy, cc_w, row_h), HitId::SubMenu));
+                if has_audio {
+                    rx -= audio_w;
+                    l.hits
+                        .push((IRect::new(rx, cy, audio_w, row_h), HitId::AudioMenu));
+                }
             }
             // Row 3: Trim strip card (shared geometry with paint_trim_strip)
             if self.show_trim {
@@ -5331,6 +5931,10 @@ impl App {
             if overlaps(l.video_rect, dirty) {
                 self.paint_image(hdc);
             }
+        } else if self.is_music_mode() {
+            if overlaps(l.video_rect, dirty) {
+                self.paint_music(hdc);
+            }
         } else if !st.is_loaded && overlaps(l.video_rect, dirty) {
             fill_rect(hdc, l.video_rect, CS6_COMP_BG);
             if let Some(ref err) = self.init_error {
@@ -5387,6 +5991,136 @@ impl App {
             }
         }
 
+    }
+
+    /// Music screen: a single square album cover centered on the backdrop,
+    /// with the track title / artist line fading out together with the chrome.
+    fn paint_music(&self, hdc: HDC) {
+        let l = &self.layout;
+        let area = l.video_rect;
+        if area.w <= 0 || area.h <= 0 {
+            return;
+        }
+        let st = self.state();
+        let vis = self.chrome_anim.clamp(0.0, 1.0);
+        let show_text = vis > 0.01;
+        let full = area.w.min(area.h) as f32;
+        // Slightly larger when the chrome is hidden (immersive square cover).
+        // The text block keeps its height so the cover never jumps when the
+        // controls auto-hide; only its opacity changes.
+        let side_frac = 0.66 + 0.16 * (1.0 - vis);
+        let max_side = self.s(560).max(self.s(140));
+        let min_side = self.s(120).min(area.w.max(1)).min(area.h.max(1));
+        let side = ((full * side_frac).round() as i32).clamp(min_side, max_side.max(min_side));
+        let text_gap = self.s(18);
+        let text_h = self.s(52);
+        let block_h = side + text_gap + text_h;
+        let top = area.y + (area.h - block_h) / 2;
+        let cover = IRect::new(area.cx() - side / 2, top, side, side);
+        let rad = self.s(18);
+
+        // Soft drop shadow under the cover card.
+        for i in (1..=6).rev() {
+            let e = self.s(i);
+            fill_round_rect_alpha(
+                hdc,
+                IRect::new(
+                    cover.x - e / 2,
+                    cover.y - e / 2 + self.s(5),
+                    cover.w + e,
+                    cover.h + e,
+                ),
+                rad + e / 2,
+                rgb(0, 0, 0),
+                0.040,
+            );
+        }
+
+        if let Some((hbmp, bw, bh)) = self.cover_dib {
+            draw_round_image(hdc, hbmp, bw, bh, cover, rad);
+        } else {
+            fill_round_rect(hdc, cover, rad, rgb(38, 38, 45));
+            stroke_round_rect(hdc, cover, rad, rgb(74, 72, 84), 1);
+            // Stylised music note placeholder.
+            let col = blend_rgb(rgb(38, 38, 45), accent(), 0.70);
+            let n = (side as f32 * 0.20).round() as i32;
+            let ncx = cover.cx();
+            let ncy = cover.cy();
+            fill_circle(
+                hdc,
+                ncx - n * 20 / 100,
+                ncy + n * 48 / 100,
+                (n * 28 / 100).max(self.s(5)),
+                col,
+            );
+            let stem_w = (n * 9 / 100).max(self.s(3));
+            let stem_x = ncx + n * 3 / 100;
+            let stem_y = ncy - n * 70 / 100;
+            fill_rect(
+                hdc,
+                IRect::new(stem_x, stem_y, stem_w, n * 118 / 100),
+                col,
+            );
+            let fx = stem_x + stem_w;
+            let pts = [
+                POINT { x: fx, y: stem_y },
+                POINT { x: fx + n * 34 / 100, y: stem_y + n * 10 / 100 },
+                POINT { x: fx + n * 28 / 100, y: stem_y + n * 36 / 100 },
+                POINT { x: fx, y: stem_y + n * 22 / 100 },
+            ];
+            fill_poly(hdc, &pts, col, None);
+        }
+
+        if show_text {
+            let base = rgb(19, 19, 25);
+            let title = if !st.meta_title.is_empty() {
+                st.meta_title.clone()
+            } else if let Some(stem) = self
+                .current_path()
+                .and_then(|p| p.file_stem().map(|s| s.to_string_lossy().into_owned()))
+            {
+                if !stem.is_empty() {
+                    stem
+                } else {
+                    st.title.clone()
+                }
+            } else {
+                st.title.clone()
+            };
+            let mut parts = Vec::new();
+            if !st.artist.is_empty() {
+                parts.push(st.artist.clone());
+            }
+            if !st.album.is_empty() {
+                parts.push(st.album.clone());
+            }
+            let sub = parts.join("  \u{2022}  ");
+            let tr = IRect::new(
+                area.x + self.s(24),
+                cover.bottom() + text_gap,
+                (area.w - self.s(48)).max(0),
+                self.s(26),
+            );
+            draw_text(
+                hdc,
+                tr,
+                &title,
+                self.fonts.ui_bold,
+                blend_rgb(base, CS6_TEXT_BRIGHT, vis),
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+            );
+            if !sub.is_empty() {
+                let sr = IRect::new(tr.x, tr.bottom() - self.s(2), tr.w, self.s(22));
+                draw_text(
+                    hdc,
+                    sr,
+                    &sub,
+                    self.fonts.ui_small,
+                    blend_rgb(base, CS6_TEXT_DIM, vis),
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                );
+            }
+        }
     }
 
     fn paint_top_bar(&self, hdc: HDC) {
@@ -5949,6 +6683,38 @@ impl App {
             }
         }
 
+        // Music: previous / next track circles flanking Play/Pause
+        for (id, icon) in [(HitId::Prev, VecIcon::Prev), (HitId::Next, VecIcon::Next)] {
+            if let Some(r) = l.rect_of(id) {
+                let hov = self.hover_id == id && loaded;
+                let rad = r.w / 2;
+                let rim = if !loaded {
+                    rgb(54, 54, 60)
+                } else if hov {
+                    blend_rgb(accent(), rgb(255, 255, 255), 0.25)
+                } else {
+                    rgb(86, 86, 94)
+                };
+                let inner = if !loaded {
+                    rgb(38, 38, 44)
+                } else if hov {
+                    blend_rgb(rgb(54, 54, 60), accent(), 0.22)
+                } else {
+                    rgb(48, 48, 54)
+                };
+                fill_circle(hdc, r.cx(), r.cy(), rad, rim);
+                fill_circle(hdc, r.cx(), r.cy(), (rad - self.s(1)).max(1), inner);
+                let glyph_col = if !loaded {
+                    CS6_TEXT_DISABLED
+                } else if hov {
+                    CS6_TEXT_BRIGHT
+                } else {
+                    CS6_TEXT
+                };
+                draw_vec_icon(hdc, r.cx(), r.cy(), icon, glyph_col);
+            }
+        }
+
         // Big accent play/pause circle
         if let Some(r) = l.rect_of(HitId::PlayPause) {
             let hov = self.hover_id == HitId::PlayPause && loaded;
@@ -6116,6 +6882,36 @@ impl App {
             );
         }
 
+        // Shuffle (music mode)
+        if let Some(r) = l.rect_of(HitId::Shuffle) {
+            let hov = self.hover_id == HitId::Shuffle && loaded;
+            draw_cs6_button(
+                hdc,
+                r,
+                "Shuffle",
+                self.fonts.ui_small,
+                self.shuffle,
+                hov,
+                loaded,
+                accent(),
+            );
+        }
+
+        // Stop (GIF / music mode)
+        if let Some(r) = l.rect_of(HitId::StopPlayback) {
+            let hov = self.hover_id == HitId::StopPlayback && loaded;
+            draw_cs6_button(
+                hdc,
+                r,
+                "Stop",
+                self.fonts.ui_small,
+                false,
+                hov,
+                loaded,
+                AE_RED,
+            );
+        }
+
         // Trim
         if let Some(r) = l.rect_of(HitId::TrimToggle) {
             let hov = self.hover_id == HitId::TrimToggle;
@@ -6148,6 +6944,9 @@ impl App {
     }
 
     fn paint_timeline(&self, hdc: HDC) {
+        if self.is_gif_mode() {
+            return;
+        }
         let l = &self.layout;
         let st = self.state();
 
@@ -6849,6 +7648,7 @@ impl App {
         if self.loop_video != prefs.loop_video {
             self.loop_video = prefs.loop_video;
         }
+        self.shuffle = prefs.shuffle;
         self.sync_loop();
         self.library_tiles = prefs.library_tiles;
         self.chrome_visible = true;
@@ -6859,25 +7659,46 @@ impl App {
     }
 
     /// The video repeats unless the Trim panel is in charge of playback.
+    /// GIFs always loop; music never loops at the mpv level so the player can
+    /// fade out and advance to the next track in the playlist.
     fn sync_loop(&mut self) {
-        let on = self.loop_video && !self.show_trim && !self.trim_loop_preview;
+        let music = self.is_music_mode();
+        let gif = self.is_gif_mode();
+        let on = !music && (self.loop_video || gif) && !self.show_trim && !self.trim_loop_preview;
         if let Some(p) = self.player.as_mut() {
             p.set_loop(on);
         }
     }
 
     fn toggle_loop_video(&mut self) {
+        if self.is_gif_mode() {
+            self.show_toast("GIFs always loop");
+            return;
+        }
         self.loop_video = !self.loop_video;
         crate::settings::set_loop_video(self.loop_video);
         self.sync_loop();
         // A video that already stopped on its last frame starts over right away
+        let is_music = self.is_music_mode();
+        let is_gif = self.is_gif_mode();
         if let Some(p) = self.player.as_mut() {
-            if self.loop_video && !self.show_trim && p.state.eof_reached {
+            if self.loop_video && !self.show_trim && !is_music && !is_gif && p.state.eof_reached {
                 p.seek_absolute(0.0);
                 p.set_pause(false);
             }
         }
-        self.show_toast(if self.loop_video { "Loop on" } else { "Loop off" });
+        let toast = if self.is_music_mode() {
+            if self.loop_video {
+                "Wrap playlist on"
+            } else {
+                "Wrap playlist off"
+            }
+        } else if self.loop_video {
+            "Loop on"
+        } else {
+            "Loop off"
+        };
+        self.show_toast(toast);
     }
 
     fn open_video_menu(&mut self) {
@@ -6971,7 +7792,7 @@ impl App {
         );
         match cmd {
             1 => {
-                let text = "Space: Play / Pause\nF / F11: Fullscreen (Esc leaves)\nLeft / Right: Prev / Next photo or video   Right Ctrl + Left / Right: Seek 10s\nShift+Left / Right: 3s   Alt: 10s   Ctrl: 60s   Ctrl+Alt: 5 min seek\n(seek buttons ±10s sit beside Play/Pause)\n, / . or PgUp / PgDn or E: Prev / Next Frame (Shift+E = previous)\nN / P: Next / Previous video\nCtrl+L: Playlist   Tab: Info\nT: Trim panel   I / O: Set Trim In / Out   L: Loop (Trim: In-Out range)\nCtrl+E: Save Trim\nUp / Down or Ctrl+Up / Ctrl+Down: Volume (M = Mute)\nMouse wheel: Volume   Ctrl + wheel: Subtitle size\n+ / - or ] / [: Speed up / down   = or Backspace: Normal speed\nV: Cycle subtitle track   Alt+V: Reverse   Shift+V or S: Subtitles on/off\nB: Cycle audio track (Shift/Alt = reverse)\nG / H: Subtitle delay -/+ 0.05s (Z / X also work)\nJ / K: Audio delay -/+ 0.05s\nCtrl++ / Ctrl+-: Bigger / smaller subtitles   Ctrl+0: Reset size\nAlt+Up / Alt+Down: Subtitles higher / lower\nCtrl+Shift+K: Reset audio & subtitle delay\nF12 or Shift+S: PNG Snapshot   R: Rotate 90 deg   H/V: Flip (auto-saved)\nTop bar: Library / heart / + album / Copy / ... (Set as Desktop Background)\nCtrl+C: Copy photo to clipboard (video: file path)\nCtrl+O / Ctrl+U / Ctrl+T / Ctrl+Q: Open file / URL / Always on Top / Quit\nCtrl+, : Settings (accent color, panel opacity, backdrop, library layout, ...)\n\nImages: Left / Right = previous / next, C = crop (Enter = apply),\nR = rotate, H / V = flip, 0 / 1 = fit / 100%, Ctrl+Z = undo, Ctrl+S = save";
+                let text = "Space: Play / Pause\nF / F11: Fullscreen (Esc leaves)\nLeft / Right: Prev / Next photo or video   Right Ctrl + Left / Right: Seek 10s\nShift+Left / Right: 3s   Alt: 10s   Ctrl: 60s   Ctrl+Alt: 5 min seek\n(seek buttons ±10s sit beside Play/Pause)\n, / . or PgUp / PgDn or E: Prev / Next Frame (Shift+E = previous)\nN / P: Next / Previous video\nCtrl+L: Playlist   Tab: Info\nT: Trim panel   I / O: Set Trim In / Out   L: Loop (Trim: In-Out range)\nCtrl+E: Save Trim\nUp / Down or Ctrl+Up / Ctrl+Down: Volume (M = Mute)\nMouse wheel: Volume   Ctrl + wheel: Subtitle size\n+ / - or ] / [: Speed up / down   = or Backspace: Normal speed\nV: Cycle subtitle track   Alt+V: Reverse   Shift+V or S: Subtitles on/off\nB: Cycle audio track (Shift/Alt = reverse)\nG / H: Subtitle delay -/+ 0.05s (Z / X also work)\nJ / K: Audio delay -/+ 0.05s\nCtrl++ / Ctrl+-: Bigger / smaller subtitles   Ctrl+0: Reset size\nAlt+Up / Alt+Down: Subtitles higher / lower\nCtrl+Shift+K: Reset audio & subtitle delay\nF12 or Shift+S: PNG Snapshot   R: Rotate 90 deg   H/V: Flip (auto-saved)\nTop bar: Library / heart / + album / Copy / ... (Set as Desktop Background)\nCtrl+C: Copy photo to clipboard (video: file path)\nCtrl+O / Ctrl+U / Ctrl+T / Ctrl+Q: Open file / URL / Always on Top / Quit\nCtrl+, : Settings (accent color, panel opacity, backdrop, library layout, ...)\nMedia keys: Play/Pause, Stop, Next, Prev (while media is loaded)\nMusic: album cover (embedded or online), Shuffle, auto-advance to next track\nGIFs loop automatically; Stop button pauses at the start\n\nImages: Left / Right = previous / next, C = crop (Enter = apply),\nR = rotate, H / V = flip, 0 / 1 = fit / 100%, Ctrl+Z = undo, Ctrl+S = save";
                 let wt = to_wide(text);
                 let wc = to_wide("Keyboard Shortcuts — ViewItAll");
                 unsafe {
@@ -7398,6 +8219,8 @@ impl App {
                 }
             }
             HitId::Loop => self.toggle_loop_video(),
+            HitId::StopPlayback => self.stop_playback(),
+            HitId::Shuffle => self.toggle_shuffle(),
             HitId::FrameBack => {
                 if let Some(p) = self.player.as_mut() {
                     p.frame_back_step();
@@ -7419,7 +8242,7 @@ impl App {
             HitId::AudioMenu => self.open_audio_menu(),
             HitId::SubMenu => self.open_sub_menu(),
             HitId::TrimToggle => {
-                if self.state().is_loaded {
+                if self.state().is_loaded && self.trim_allowed() {
                     let was_open = self.show_trim;
                     self.show_trim = !self.show_trim;
                     // The range preview belongs to the Trim panel; remember its
@@ -8023,6 +8846,20 @@ impl App {
         let shift = unsafe { (GetKeyState(VK_SHIFT as i32) as u16 & 0x8000) != 0 };
         let alt = unsafe { (GetKeyState(VK_MENU as i32) as u16 & 0x8000) != 0 };
 
+        // Hardware media keys (also caught globally by the low-level hook).
+        let media_cmd = match vk {
+            0xB3 => Some(1),
+            0xB2 => Some(2),
+            0xB0 => Some(3),
+            0xB1 => Some(4),
+            _ => None,
+        };
+        if let Some(m) = media_cmd {
+            if self.handle_media_key(m) {
+                return;
+            }
+        }
+
         // Ctrl+,: open Settings from any view (including Library).
         if ctrl && vk == 0xBC {
             self.open_settings_dialog();
@@ -8269,7 +9106,7 @@ impl App {
             }
             0x54 => {
                 // T: Trim panel
-                if self.state().is_loaded {
+                if self.state().is_loaded && self.trim_allowed() {
                     self.show_trim = !self.show_trim;
                     self.trim_loop_preview &= self.show_trim;
                     self.recompute_layout();
@@ -8284,7 +9121,7 @@ impl App {
             }
             0x49 => {
                 // I: set Trim In
-                if self.state().is_loaded {
+                if self.state().is_loaded && self.trim_allowed() {
                     self.show_trim = true;
                     let dur = self.state().duration;
                     self.trim_start = self.state().time_pos.clamp(0.0, dur);
@@ -8298,7 +9135,7 @@ impl App {
             }
             0x4F => {
                 // O: set Trim Out
-                if self.state().is_loaded {
+                if self.state().is_loaded && self.trim_allowed() {
                     self.show_trim = true;
                     let dur = self.state().duration;
                     self.trim_end = self.state().time_pos.clamp(0.0, dur);
@@ -8406,6 +9243,7 @@ impl App {
         } else if media_paths.len() > 1 {
             self.clear_filmstrip_cache();
             self.playlist = media_paths;
+            self.reset_shuffle_queue();
             self.playlist_index = Some(0);
             if let Some(first) = self.playlist.first().cloned() {
                 self.play_path_only(first);
@@ -8665,6 +9503,343 @@ fn spawn_preview_extract(
                         PostMessageW(hwnd as HWND, WM_APP_PREVIEW_WAKEUP, 0, 0);
                     }
                 }
+            }
+        }
+    });
+}
+
+// ============================================================================
+// Music album covers: embedded tag extraction + online lookup (iTunes Search)
+// ============================================================================
+const COVER_SIZE: u32 = 600;
+
+fn cover_cache_dir() -> Option<PathBuf> {
+    let base = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    Some(base.join("ViewItAll").join("covers"))
+}
+
+fn hash_text(s: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    s.hash(&mut h);
+    h.finish()
+}
+
+fn hash_file_path(path: &Path) -> u64 {
+    use std::hash::{Hash, Hasher};
+    use std::time::UNIX_EPOCH;
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    path.to_string_lossy().to_lowercase().hash(&mut h);
+    if let Ok(meta) = std::fs::metadata(path) {
+        meta.len().hash(&mut h);
+        if let Ok(mtime) = meta.modified() {
+            if let Ok(d) = mtime.duration_since(UNIX_EPOCH) {
+                d.as_secs().hash(&mut h);
+                d.subsec_nanos().hash(&mut h);
+            }
+        }
+    }
+    h.finish()
+}
+
+fn write_cache_file(path: &Path, bytes: &[u8]) {
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    let n = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("tmp{}_{}", std::process::id(), n));
+    if std::fs::write(&tmp, bytes).is_ok() {
+        if std::fs::rename(&tmp, path).is_err() {
+            let _ = std::fs::remove_file(path);
+            let _ = std::fs::rename(&tmp, path);
+        }
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
+fn decode_square_bgra(bytes: &[u8]) -> Option<(i32, i32, Vec<u8>)> {
+    let img = image::load_from_memory(bytes).ok()?;
+    let rgba = img.to_rgba8();
+    let (w, h) = rgba.dimensions();
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let side = w.min(h);
+    let x0 = (w - side) / 2;
+    let y0 = (h - side) / 2;
+    let cropped = image::imageops::crop_imm(&rgba, x0, y0, side, side).to_image();
+    let out = if side != COVER_SIZE {
+        image::imageops::resize(
+            &cropped,
+            COVER_SIZE,
+            COVER_SIZE,
+            image::imageops::FilterType::Lanczos3,
+        )
+    } else {
+        cropped
+    };
+    let (ow, oh) = out.dimensions();
+    let mut bgra = Vec::with_capacity((ow * oh * 4) as usize);
+    for p in out.pixels() {
+        bgra.extend_from_slice(&[p[2], p[1], p[0], 255]);
+    }
+    Some((ow as i32, oh as i32, bgra))
+}
+
+fn extract_embedded_cover(path: &Path) -> Option<Vec<u8>> {
+    let ffmpeg = find_ffmpeg()?;
+    let mut cmd = std::process::Command::new(ffmpeg);
+    cmd.arg("-nostdin")
+        .arg("-hide_banner")
+        .arg("-loglevel")
+        .arg("error")
+        .arg("-i")
+        .arg(path)
+        .arg("-map")
+        .arg("0:v:0")
+        .arg("-an")
+        .arg("-sn")
+        .arg("-dn")
+        .arg("-frames:v")
+        .arg("1")
+        .arg("-f")
+        .arg("image2pipe")
+        .arg("-vcodec")
+        .arg("png")
+        .arg("pipe:1");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    let out = cmd.output().ok()?;
+    if out.status.success() && out.stdout.len() > 64 {
+        Some(out.stdout)
+    } else {
+        None
+    }
+}
+
+fn cover_http_agent() -> ureq::Agent {
+    let tls = ureq::tls::TlsConfig::builder()
+        .provider(ureq::tls::TlsProvider::NativeTls)
+        .build();
+    ureq::Agent::config_builder()
+        .tls_config(tls)
+        .timeout_connect(Some(std::time::Duration::from_secs(6)))
+        .timeout_global(Some(std::time::Duration::from_secs(10)))
+        .build()
+        .into()
+}
+
+fn url_encode_component(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else if b == b' ' {
+            out.push('+');
+        } else {
+            out.push_str(&format!("%{:02X}", b));
+        }
+    }
+    out
+}
+
+fn fetch_online_cover(artist: &str, album: &str, title: &str) -> Option<Vec<u8>> {
+    let artist = artist.trim();
+    let album = album.trim();
+    let title = title.trim();
+    // Only search with real embedded tags; never leak local file/folder names.
+    let mut terms: Vec<String> = Vec::new();
+    if !artist.is_empty() && !album.is_empty() {
+        terms.push(format!("{} {}", artist, album));
+    }
+    if !artist.is_empty() && !title.is_empty() {
+        terms.push(format!("{} {}", artist, title));
+    }
+    if !title.is_empty() {
+        terms.push(title.to_string());
+    }
+    if terms.is_empty() {
+        return None;
+    }
+    let agent = cover_http_agent();
+    let ua = format!("ViewItAll/{}", crate::updater::CURRENT_VERSION);
+    let album_low = album.to_lowercase();
+    let artist_low = artist.to_lowercase();
+    for term in terms.into_iter().take(3) {
+        let url = format!(
+            "https://itunes.apple.com/search?term={}&media=music&entity=song&limit=5",
+            url_encode_component(&term)
+        );
+        let Ok(mut resp) = agent
+            .get(&url)
+            .header("User-Agent", &ua)
+            .header("Accept", "application/json")
+            .call()
+        else {
+            continue;
+        };
+        let Ok(text) = resp.body_mut().read_to_string() else {
+            continue;
+        };
+        let Ok(json) = serde_json::from_str::<serde_json::Value>(&text) else {
+            continue;
+        };
+        let Some(results) = json.get("results").and_then(|v| v.as_array()) else {
+            continue;
+        };
+        let mut artwork: Option<String> = None;
+        let has_tags = !artist_low.is_empty() || !album_low.is_empty() || !title.is_empty();
+        for r in results {
+            let Some(url) = r.get("artworkUrl100").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            if url.is_empty() {
+                continue;
+            }
+            let coll = r
+                .get("collectionName")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_lowercase();
+            let art_name = r
+                .get("artistName")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_lowercase();
+            let text_match = |want: &str, got: &str| {
+                !want.is_empty()
+                    && !got.is_empty()
+                    && (got == want || got.contains(want) || want.contains(got))
+            };
+            if !album_low.is_empty() {
+                // Require the album to match; an artist-only hit would show
+                // the wrong record's artwork and poison the cache.
+                if text_match(&album_low, &coll) {
+                    artwork = Some(url.to_string());
+                    break;
+                }
+            } else if !artist_low.is_empty() {
+                if text_match(&artist_low, &art_name) {
+                    artwork = Some(url.to_string());
+                    break;
+                }
+            } else if has_tags {
+                artwork = Some(url.to_string());
+                break;
+            }
+        }
+        let Some(art) = artwork else {
+            continue;
+        };
+        let hi = art
+            .replace("100x100bb", "600x600bb")
+            .replace("100x100-75", "600x600-75");
+        let Ok(resp) = agent.get(&hi).header("User-Agent", &ua).call() else {
+            continue;
+        };
+        let reader = resp.into_body().into_reader();
+        use std::io::Read;
+        let mut bytes = Vec::new();
+        if reader.take(16 * 1024 * 1024).read_to_end(&mut bytes).is_ok() && bytes.len() > 256 {
+            return Some(bytes);
+        }
+    }
+    None
+}
+
+fn spawn_cover_worker(
+    hwnd: isize,
+    tx: Sender<CoverMsg>,
+    epoch: Arc<AtomicU64>,
+    path: PathBuf,
+    req_id: u64,
+    artist: String,
+    album: String,
+    title: String,
+    has_embedded: bool,
+) {
+    std::thread::spawn(move || {
+        let stale = || epoch.load(Ordering::SeqCst) != req_id;
+        let mut result: Option<(i32, i32, Vec<u8>)> = None;
+        let cache_dir = cover_cache_dir();
+        if let Some(dir) = &cache_dir {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let emb_cache = cache_dir
+            .as_ref()
+            .map(|d| d.join(format!("emb_{:016x}.img", hash_file_path(&path))));
+        if let Some(f) = &emb_cache {
+            if let Ok(bytes) = std::fs::read(f) {
+                result = decode_square_bgra(&bytes);
+            }
+        }
+        if result.is_none() && has_embedded && !stale() {
+            if let Some(bytes) = extract_embedded_cover(&path) {
+                if let Some(f) = &emb_cache {
+                    write_cache_file(f, &bytes);
+                }
+                result = decode_square_bgra(&bytes);
+            }
+        }
+        if result.is_none() && !stale() {
+            let dl_cache = cache_dir.as_ref().map(|d| {
+                let key = if !album.trim().is_empty() && !artist.trim().is_empty() {
+                    format!(
+                        "dl_{:016x}.img",
+                        hash_text(&format!(
+                            "{}|{}",
+                            artist.trim().to_lowercase(),
+                            album.trim().to_lowercase()
+                        ))
+                    )
+                } else {
+                    format!("dl_{:016x}.img", hash_file_path(&path))
+                };
+                d.join(key)
+            });
+            if let Some(f) = &dl_cache {
+                if let Ok(bytes) = std::fs::read(f) {
+                    result = decode_square_bgra(&bytes);
+                }
+            }
+            if result.is_none() && !stale() {
+                if let Some(bytes) = fetch_online_cover(&artist, &album, &title) {
+                    if !stale() {
+                        if let Some(f) = &dl_cache {
+                            write_cache_file(f, &bytes);
+                        }
+                        result = decode_square_bgra(&bytes);
+                    }
+                }
+            }
+        }
+        if stale() {
+            return;
+        }
+        let msg = match result {
+            Some((w, h, bgra)) => CoverMsg {
+                path,
+                req_id,
+                w,
+                h,
+                bgra,
+                ok: true,
+            },
+            None => CoverMsg {
+                path,
+                req_id,
+                w: 0,
+                h: 0,
+                bgra: Vec::new(),
+                ok: false,
+            },
+        };
+        if tx.send(msg).is_ok() {
+            unsafe {
+                PostMessageW(hwnd as HWND, WM_APP_COVER_WAKEUP, 0, 0);
             }
         }
     });
@@ -9176,6 +10351,16 @@ pub fn run(initial_file: Option<PathBuf>) {
         }
         allow_dark_mode_for_window(hwnd);
 
+        // Global media-key hook (Play/Pause, Stop, Next, Prev) posts WM_APP_MEDIA.
+        MAIN_HWND.store(hwnd as *mut c_void, Ordering::SeqCst);
+        let kb_hook = SetWindowsHookExW(
+            WH_KEYBOARD_LL,
+            Some(media_kb_proc),
+            GetModuleHandleW(std::ptr::null()),
+            0,
+        );
+        KEYBOARD_HOOK.store(kb_hook as *mut c_void, Ordering::SeqCst);
+
         // Native Windows 10/11 dark titlebar + rounded Windows 11 corners
         let dark: i32 = 1;
         let _ = DwmSetWindowAttribute(
@@ -9274,6 +10459,7 @@ pub fn run(initial_file: Option<PathBuf>) {
         let update_wakeup = WakeupSignal::new(hwnd, WM_APP_UPDATE_WAKEUP);
         let (preview_tx, preview_rx) = mpsc::channel();
         let (film_tx, film_rx) = mpsc::channel();
+        let (cover_tx, cover_rx) = mpsc::channel();
 
         let app = Box::new(App {
             hwnd,
@@ -9391,6 +10577,20 @@ pub fn run(initial_file: Option<PathBuf>) {
             pending_initial: initial_file,
             last_title: "ViewItAll".to_string(),
             layout: LayoutCache::default(),
+            cover_tx,
+            cover_rx,
+            cover_gen: 0,
+            cover_target: None,
+            cover_inflight: None,
+            cover_dib: None,
+            cover_failed: false,
+            cover_epoch: Arc::new(AtomicU64::new(0)),
+            shuffle: startup_prefs.shuffle,
+            shuffle_bag: Vec::new(),
+            shuffle_history: Vec::new(),
+            shuffle_primed: false,
+            music_fade_in: None,
+            music_fade_scale: 1.0,
         });
 
         let app_ptr = Box::into_raw(app);
@@ -9425,10 +10625,19 @@ pub fn run(initial_file: Option<PathBuf>) {
         }
 
         // Clean teardown
+        let kb_hook = KEYBOARD_HOOK.swap(std::ptr::null_mut(), Ordering::SeqCst);
+        if !kb_hook.is_null() {
+            UnhookWindowsHookEx(kb_hook as HHOOK);
+        }
+        MAIN_HWND.store(std::ptr::null_mut(), Ordering::SeqCst);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
         let mut boxed = Box::from_raw(app_ptr);
         PREVIEW_DIB.store(std::ptr::null_mut(), Ordering::SeqCst);
         if let Some((hbmp, _, _)) = boxed.preview_dib.take() {
+            DeleteObject(hbmp);
+        }
+        if let Some((hbmp, _, _)) = boxed.cover_dib.take() {
+            evict_round_image_cache(hbmp);
             DeleteObject(hbmp);
         }
         for (_, (hbmp, _, _)) in boxed.film_thumbs.drain() {
@@ -9499,6 +10708,50 @@ unsafe fn update_region_rects(hwnd: HWND) -> Vec<RECT> {
     out
 }
 
+unsafe extern "system" fn media_kb_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if code >= 0
+        && (wparam == WM_KEYDOWN as usize || wparam == WM_SYSKEYDOWN as usize)
+        && lparam != 0
+    {
+        let kb = unsafe { &*(lparam as *const KBDLLHOOKSTRUCT) };
+        let cmd = match kb.vkCode {
+            0xB3 => 1usize, // VK_MEDIA_PLAY_PAUSE
+            0xB2 => 2,      // VK_MEDIA_STOP
+            0xB0 => 3,      // VK_MEDIA_NEXT_TRACK
+            0xB1 => 4,      // VK_MEDIA_PREV_TRACK
+            _ => 0,
+        };
+        if cmd != 0 {
+            let hwnd = MAIN_HWND.load(Ordering::SeqCst) as HWND;
+            if !hwnd.is_null() {
+                // Only take over the media keys while ViewItAll actually has
+                // media loaded; otherwise let Windows / other apps handle them.
+                let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const App;
+                let active = !ptr.is_null()
+                    && unsafe { (*ptr).player.as_ref().is_some_and(|p| p.state.is_loaded) };
+                if active {
+                    // Swallow key auto-repeat: one media action per press.
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_millis() as u64)
+                        .unwrap_or(0);
+                    let last_vk = LAST_MEDIA_VK.load(Ordering::Relaxed);
+                    let last_tick = LAST_MEDIA_TICK.load(Ordering::Relaxed);
+                    if !(last_vk == kb.vkCode && now.saturating_sub(last_tick) < 300) {
+                        LAST_MEDIA_VK.store(kb.vkCode, Ordering::Relaxed);
+                        LAST_MEDIA_TICK.store(now, Ordering::Relaxed);
+                        unsafe {
+                            PostMessageW(hwnd, WM_APP_MEDIA, cmd, 0);
+                        }
+                    }
+                    return 1;
+                }
+            }
+        }
+    }
+    unsafe { CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam) }
+}
+
 unsafe extern "system" fn main_wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -9537,6 +10790,37 @@ unsafe extern "system" fn main_wnd_proc(
         WM_APP_THUMB_WAKEUP => {
             app.handle_thumb_wakeup();
             0
+        }
+        WM_APP_MEDIA => {
+            app.handle_media_key(wparam as u32);
+            0
+        }
+
+        WM_APP_COVER_WAKEUP => {
+            app.handle_cover_wakeup();
+            0
+        }
+        WM_APPCOMMAND => {
+            // GET_APPCOMMAND_LPARAM: HIWORD(lParam) & ~FAPPCOMMAND_MASK (0x0FFF)
+            let cmd = ((lparam >> 16) & 0x0FFF) as u32;
+            let media = match cmd {
+                11 => Some(3), // APPCOMMAND_MEDIA_NEXTTRACK
+                12 => Some(4), // APPCOMMAND_MEDIA_PREVTRACK
+                13 => Some(2), // APPCOMMAND_MEDIA_STOP
+                14 => Some(1), // APPCOMMAND_MEDIA_PLAY_PAUSE
+                46 => Some(5), // APPCOMMAND_MEDIA_PLAY
+                47 => Some(6), // APPCOMMAND_MEDIA_PAUSE
+                _ => None,
+            };
+            if let Some(m) = media {
+                if app.handle_media_key(m) {
+                    1
+                } else {
+                    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+                }
+            } else {
+                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            }
         }
         WM_TIMER => {
             if wparam == TIMER_HUD {
@@ -10584,6 +11868,7 @@ const SET_SWATCH0: u8 = 10; // 10..=14
 const SET_SLIDER: u8 = 20;
 const SET_TGL_BACKDROP: u8 = 30;
 const SET_TGL_LOOP: u8 = 31;
+const SET_TGL_SHUFFLE: u8 = 38;
 const SET_TGL_AUTOHIDE: u8 = 32;
 const SET_TGL_TRIMLOOP: u8 = 33;
 const SET_TGL_TOPMOST: u8 = 34;
@@ -10615,6 +11900,8 @@ struct SettingsLayout {
     seg_details: IRect,
     lbl_loop: IRect,
     tgl_loop: IRect,
+    lbl_shuffle: IRect,
+    tgl_shuffle: IRect,
     lbl_autohide: IRect,
     tgl_autohide: IRect,
     lbl_trimloop: IRect,
@@ -10696,6 +11983,10 @@ fn settings_layout(dpi: u32) -> SettingsLayout {
     let tgl_loop = IRect::new(right - sw_w, y + (row_h - sw_h) / 2, sw_w, sw_h);
     y += row_h;
 
+    let lbl_shuffle = IRect::new(pad, y, sc(320), row_h);
+    let tgl_shuffle = IRect::new(right - sw_w, y + (row_h - sw_h) / 2, sw_w, sw_h);
+    y += row_h;
+
     let lbl_autohide = IRect::new(pad, y, sc(340), row_h);
     let tgl_autohide = IRect::new(right - sw_w, y + (row_h - sw_h) / 2, sw_w, sw_h);
     y += row_h;
@@ -10751,6 +12042,8 @@ fn settings_layout(dpi: u32) -> SettingsLayout {
         seg_details,
         lbl_loop,
         tgl_loop,
+        lbl_shuffle,
+        tgl_shuffle,
         lbl_autohide,
         tgl_autohide,
         lbl_trimloop,
@@ -10806,6 +12099,7 @@ fn settings_hit(st: &SettingsDlgState, x: i32, y: i32) -> u8 {
     let toggles = [
         (l.tgl_glow, SET_TGL_BACKDROP),
         (l.tgl_loop, SET_TGL_LOOP),
+        (l.tgl_shuffle, SET_TGL_SHUFFLE),
         (l.tgl_autohide, SET_TGL_AUTOHIDE),
         (l.tgl_trimloop, SET_TGL_TRIMLOOP),
         (l.tgl_topmost, SET_TGL_TOPMOST),
@@ -10862,6 +12156,10 @@ fn settings_click(st: &mut SettingsDlgState, id: u8, x: i32) {
         }
         SET_TGL_LOOP => {
             st.prefs.loop_video = !st.prefs.loop_video;
+            settings_commit(st);
+        }
+        SET_TGL_SHUFFLE => {
+            st.prefs.shuffle = !st.prefs.shuffle;
             settings_commit(st);
         }
         SET_TGL_AUTOHIDE => {
@@ -11347,8 +12645,11 @@ unsafe extern "system" fn settings_dlg_proc(
                 );
             }
 
-            row_label(l.lbl_loop, "Loop videos");
+            row_label(l.lbl_loop, "Loop videos / wrap playlist");
             draw_toggle(hdc, l.tgl_loop, st.prefs.loop_video, st.hover == SET_TGL_LOOP, true);
+
+            row_label(l.lbl_shuffle, "Shuffle music");
+            draw_toggle(hdc, l.tgl_shuffle, st.prefs.shuffle, st.hover == SET_TGL_SHUFFLE, true);
 
             row_label(l.lbl_autohide, "Auto-hide controls during playback");
             draw_toggle(
@@ -11820,6 +13121,20 @@ fn is_media_file(path: &Path) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
         .map(|s| MEDIA_EXTENSIONS.contains(&s.to_ascii_lowercase().as_str()))
+        .unwrap_or(false)
+}
+
+fn is_audio_file(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|s| AUDIO_EXTENSIONS.contains(&s.to_ascii_lowercase().as_str()))
+        .unwrap_or(false)
+}
+
+fn is_gif_file(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.eq_ignore_ascii_case("gif"))
         .unwrap_or(false)
 }
 
