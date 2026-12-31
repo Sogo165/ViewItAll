@@ -553,6 +553,7 @@ impl ViewItAllApp {
             include_subtitles: self.trim_include_subs,
             fallback_video_bitrate_bps: fallback_bps,
             fallback_video_codec: Some(player.state.media_info.video_codec.clone()),
+            replace_target: None,
         };
 
         self.show_trim = true;
@@ -2369,7 +2370,7 @@ impl ViewItAllApp {
 
                 // Compact status strip only while running or finished
                 match self.trimmer.current_status() {
-                    TrimStatus::Idle => {}
+                    TrimStatus::Idle | TrimStatus::Finalizing => {}
                     TrimStatus::Running {
                         progress,
                         speed,
