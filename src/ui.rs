@@ -556,7 +556,6 @@ pub struct App {
     shuffle: bool,
     shuffle_bag: Vec<usize>,
     shuffle_history: Vec<usize>,
-    shuffle_primed: bool,
     music_fade_in: Option<Instant>,
     music_fade_scale: f32,
 }
@@ -3241,7 +3240,6 @@ impl App {
     fn reset_shuffle_queue(&mut self) {
         self.shuffle_bag.clear();
         self.shuffle_history.clear();
-        self.shuffle_primed = false;
     }
 
     fn toggle_shuffle(&mut self) {
@@ -3484,7 +3482,6 @@ impl App {
                 if self.shuffle_bag.is_empty() {
                     self.shuffle_bag = Self::shuffle_order(&audio_indices);
                     self.shuffle_bag.retain(|&x| x != cur);
-                    self.shuffle_primed = true;
                 }
                 next = self.shuffle_bag.pop();
             } else {
@@ -3518,9 +3515,11 @@ impl App {
             if self.shuffle {
                 if forward {
                     self.shuffle_history.push(prev);
+                    if self.shuffle_history.len() > 200 {
+                        self.shuffle_history.remove(0);
+                    }
                 } else {
                     self.shuffle_bag.push(prev);
-                    self.shuffle_primed = true;
                 }
             }
             // Guard against repeated EOF events while the new file is loading.
@@ -7635,7 +7634,10 @@ impl App {
         if self.loop_video != prefs.loop_video {
             self.loop_video = prefs.loop_video;
         }
-        self.shuffle = prefs.shuffle;
+        if self.shuffle != prefs.shuffle {
+            self.shuffle = prefs.shuffle;
+            self.reset_shuffle_queue();
+        }
         self.auto_advance = prefs.autoplay_next;
         self.sync_loop();
         self.library_tiles = prefs.library_tiles;
@@ -9690,20 +9692,36 @@ fn cover_is_junk_tag(s: &str) -> bool {
 fn cover_guess_from_filename(stem: &str) -> (String, String) {
     let mut s = stem.trim();
     let digits = s.chars().take_while(|c| c.is_ascii_digit()).count();
-    if digits > 0 {
-        let rest = s[digits..].trim_start_matches(|c: char| {
-            c == ' '
-                || c == '.'
-                || c == '-'
-                || c == '_'
-                || c == ')'
-                || c == ']'
-                || c == '\u{2013}'
-                || c == '\u{2014}'
-                || c == '\u{2212}'
-        });
-        if rest.chars().count() >= 2 {
-            s = rest.trim();
+    if (1..=3).contains(&digits) {
+        let num = &s[..digits];
+        let after = &s[digits..];
+        let leading_zero = digits >= 2 && num.starts_with('0');
+        let punct_sep = after
+            .chars()
+            .next()
+            .is_some_and(|c| matches!(c, '.' | '-' | '_' | ')' | ']'));
+        let spaced_dash = after
+            .trim_start()
+            .chars()
+            .next()
+            .is_some_and(|c| matches!(c, '\u{2013}' | '\u{2014}' | '\u{2212}'));
+        // Only strip real track-number prefixes ("01 ", "01. ", "03 – ..."),
+        // not songs whose title starts with a number ("99 Luftballons - Nena").
+        if leading_zero || punct_sep || spaced_dash {
+            let rest = after.trim_start_matches(|c: char| {
+                c == ' '
+                    || c == '.'
+                    || c == '-'
+                    || c == '_'
+                    || c == ')'
+                    || c == ']'
+                    || c == '\u{2013}'
+                    || c == '\u{2014}'
+                    || c == '\u{2212}'
+            });
+            if rest.chars().count() >= 2 {
+                s = rest.trim();
+            }
         }
     }
     for sep in [" - ", " – ", " — ", " − ", " _ "] {
@@ -9795,7 +9813,52 @@ impl CoverQuery {
         terms
     }
 
+    /// Canonical cache key built from the cleaned/normalized fields only, so
+    /// junk tags ("Unknown Album") or case/diacritic differences can never
+    /// make two different songs share one cached cover.
+    fn cache_key(&self) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        if !self.n_artist.is_empty() {
+            parts.push(format!("a={}", self.n_artist));
+        }
+        if !self.n_album.is_empty() {
+            parts.push(format!("al={}", self.n_album));
+        }
+        if !self.n_title.is_empty() {
+            parts.push(format!("t={}", self.n_title));
+        }
+        format!("v2|{}", parts.join("|"))
+    }
+
     fn matches(&self, r_artist: &str, r_album: &str, r_title: &str) -> bool {
+        let words_contain = |hay: &str, needle: &str| -> bool {
+            if hay.is_empty() || needle.is_empty() {
+                return false;
+            }
+            format!(" {} ", hay).contains(&format!(" {} ", needle))
+        };
+        let strip_artist_extras = |s: &str| -> String {
+            let mut end = s.len();
+            for marker in [" feat ", " ft ", " featuring ", " with "] {
+                if let Some(i) = s.find(marker) {
+                    end = end.min(i);
+                }
+            }
+            let t = s[..end].trim();
+            t.strip_prefix("the ").unwrap_or(t).to_string()
+        };
+        let artist_match = |want: &str, got_raw: &str| -> bool {
+            if want.is_empty() {
+                return false;
+            }
+            let got = cover_normalize(got_raw);
+            if got.is_empty() {
+                return false;
+            }
+            // Artist names must match exactly (after trimming "feat." etc.) -
+            // substring matching would let "Air" match "Airbag".
+            strip_artist_extras(want) == strip_artist_extras(&got)
+        };
         let field_match = |want: &str, got_raw: &str| -> bool {
             if want.is_empty() {
                 return false;
@@ -9804,11 +9867,13 @@ impl CoverQuery {
             if got.is_empty() {
                 return false;
             }
+            // Whole-word containment allows "(Remastered)" suffixes without
+            // matching partial words like "Air" -> "Airbag".
             got == want
-                || (want.len() >= 3 && got.contains(want))
-                || (got.len() >= 3 && want.contains(&got))
+                || (want.len() >= 3 && words_contain(&got, want))
+                || (got.len() >= 3 && words_contain(want, &got))
         };
-        let a = field_match(&self.n_artist, r_artist);
+        let a = artist_match(&self.n_artist, r_artist);
         let al = field_match(&self.n_album, r_album);
         let t = field_match(&self.n_title, r_title);
         let has_a = !self.n_artist.is_empty();
@@ -9904,11 +9969,17 @@ fn fetch_online_cover(
             if art.is_empty() {
                 continue;
             }
+            if stale() {
+                return None;
+            }
             let hi = art
                 .replace("100x100bb", "600x600bb")
                 .replace("100x100-75", "600x600-75");
             if let Some(bytes) = download_cover_bytes(&agent, &ua, &hi) {
-                return Some(bytes);
+                if !stale() {
+                    return Some(bytes);
+                }
+                return None;
             }
         }
     }
@@ -9960,8 +10031,14 @@ fn fetch_online_cover(
             if art.is_empty() {
                 continue;
             }
+            if stale() {
+                return None;
+            }
             if let Some(bytes) = download_cover_bytes(&agent, &ua, art) {
-                return Some(bytes);
+                if !stale() {
+                    return Some(bytes);
+                }
+                return None;
             }
         }
     }
@@ -10003,28 +10080,17 @@ fn spawn_cover_worker(
             }
         }
         if result.is_none() && !stale() {
+            let file_stem = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_string();
             let dl_cache = cache_dir.as_ref().map(|d| {
-                let key_src = if !artist.trim().is_empty() && !album.trim().is_empty() {
-                    format!(
-                        "{}|{}",
-                        artist.trim().to_lowercase(),
-                        album.trim().to_lowercase()
-                    )
-                } else if !artist.trim().is_empty() && !title.trim().is_empty() {
-                    format!(
-                        "{}|{}",
-                        artist.trim().to_lowercase(),
-                        title.trim().to_lowercase()
-                    )
-                } else {
-                    String::new()
+                let key_src = match CoverQuery::build(&artist, &album, &title, &file_stem) {
+                    Some(q) => q.cache_key(),
+                    None => format!("v2|file={:016x}", hash_file_path(&path)),
                 };
-                let key = if key_src.is_empty() {
-                    format!("dl_{:016x}.img", hash_file_path(&path))
-                } else {
-                    format!("dl_{:016x}.img", hash_text(&key_src))
-                };
-                d.join(key)
+                d.join(format!("dl_{:016x}.img", hash_text(&key_src)))
             });
             if let Some(f) = &dl_cache {
                 if let Ok(bytes) = std::fs::read(f) {
@@ -10032,11 +10098,6 @@ fn spawn_cover_worker(
                 }
             }
             if result.is_none() && !stale() {
-                let file_stem = path
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("")
-                    .to_string();
                 if let Some(bytes) =
                     fetch_online_cover(&artist, &album, &title, &file_stem, &stale)
                 {
@@ -10821,7 +10882,6 @@ pub fn run(initial_file: Option<PathBuf>) {
             shuffle: startup_prefs.shuffle,
             shuffle_bag: Vec::new(),
             shuffle_history: Vec::new(),
-            shuffle_primed: false,
             music_fade_in: None,
             music_fade_scale: 1.0,
         });
@@ -13501,6 +13561,14 @@ mod library_export_tests {
             cover_guess_from_filename("One More Time"),
             (String::new(), "One More Time".to_string())
         );
+        assert_eq!(
+            cover_guess_from_filename("99 Luftballons - Nena"),
+            ("99 Luftballons".to_string(), "Nena".to_string())
+        );
+        assert_eq!(
+            cover_guess_from_filename("7 Rings - Ariana Grande"),
+            ("7 Rings".to_string(), "Ariana Grande".to_string())
+        );
     }
 
     #[test]
@@ -13527,5 +13595,26 @@ mod library_export_tests {
         assert!(q.matches("Daft Punk", "Discovery", "One More Time"));
         assert!(CoverQuery::build("", "", "", "voice").is_none());
         assert!(CoverQuery::build("", "", "", "03 Untagged").is_none());
+    }
+
+    #[test]
+    fn cover_matching_rejects_partial_artist_names() {
+        let q = CoverQuery::build("Air", "", "Air", "").unwrap();
+        assert!(!q.matches("Airbag", "Air", "Air"));
+        let q = CoverQuery::build("Daft Punk", "", "One More Time", "").unwrap();
+        assert!(!q.matches("Daft", "Discovery", "One More Time"));
+        assert!(q.matches("Daft Punk feat. Pharrell Williams", "Discovery", "One More Time"));
+    }
+
+    #[test]
+    fn cover_cache_key_never_collides_on_junk_album() {
+        let q1 = CoverQuery::build("Daft Punk", "Unknown Album", "One More Time", "").unwrap();
+        let q2 = CoverQuery::build("Daft Punk", "Unknown Album", "Get Lucky", "").unwrap();
+        assert!(q1.cache_key().starts_with("v2|"));
+        assert!(!q1.cache_key().contains("unknown"));
+        assert_ne!(q1.cache_key(), q2.cache_key());
+        let q3 = CoverQuery::build("Daft Punk", "Discovery", "One More Time", "").unwrap();
+        let q4 = CoverQuery::build("Daft Punk", "Discovery", "Get Lucky", "").unwrap();
+        assert_ne!(q3.cache_key(), q4.cache_key());
     }
 }
