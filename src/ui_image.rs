@@ -769,11 +769,15 @@ impl App {
             v.center.1.to_bits(),
             dragging,
         );
+        // Photos sit on a pure black canvas (like Windows Photos); the theme
+        // backdrop only shows behind the floating bars and docks.
+        let photo_bg = rgb(0, 0, 0);
         if self.fs_anim.is_some() {
             // Fullscreen tween: the canvas gets a new size every frame, so a
             // per-size cache bitmap would mean allocating/filling/throwing
             // away a 4K surface each frame. Stretch the photo straight into
             // the current paint buffer instead.
+            fill_rect(hdc, canvas, photo_bg);
             blit_image(hdc, v, canvas, s, dragging);
         } else {
             unsafe {
@@ -784,7 +788,7 @@ impl App {
                     let bmp = CreateCompatibleBitmap(hdc, canvas.w, canvas.h);
                     let old = SelectObject(dc, bmp);
                     let local = IRect::new(0, 0, canvas.w, canvas.h);
-                    fill_rect(dc, local, CS6_COMP_BG);
+                    fill_rect(dc, local, photo_bg);
                     blit_image(dc, v, local, s, dragging);
                     SelectObject(dc, old);
                     *cache = Some(CanvasCache { bmp, key });
