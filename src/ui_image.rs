@@ -109,12 +109,17 @@ impl ImageView {
         self.zoom = None;
     }
 
+    fn is_dragging(&self) -> bool {
+        !matches!(self.drag, ImgDrag::None)
+    }
+
     fn fit_scale(&self, canvas: IRect) -> f64 {
         let (iw, ih) = self.doc.size();
         let pad = 16;
+        // Fit to the available canvas, including upscaling (like Windows
+        // Photos). "100%" still gives the native pixel size.
         ((canvas.w - pad).max(1) as f64 / iw as f64)
             .min((canvas.h - pad).max(1) as f64 / ih as f64)
-            .min(1.0)
     }
 
     fn scale(&self, canvas: IRect) -> f64 {
@@ -177,9 +182,14 @@ impl App {
                 self.music_fade_scale = 1.0;
                 self.show_trim = false;
                 self.image = Some(ImageView::new(doc));
+                if !self.fullscreen {
+                    self.chrome_visible = true;
+                    self.last_interaction = Instant::now();
+                }
             }
             Err(e) => {
                 // MessageBox, because the video window covers toasts during playback
+                self.show_os_cursor();
                 let wt = to_wide(&e);
                 let wc = to_wide("ViewItAll");
                 unsafe {
@@ -200,6 +210,7 @@ impl App {
         if !self.image.as_ref().is_some_and(|v| v.doc.is_dirty()) {
             return true;
         }
+        self.show_os_cursor();
         let wt = to_wide("The image has unsaved changes. Discard them?");
         let wc = to_wide("ViewItAll");
         unsafe {
@@ -216,7 +227,15 @@ impl App {
         self.image.as_ref().is_some_and(|v| v.crop_mode)
     }
 
+    pub(super) fn is_dragging_image(&self) -> bool {
+        self.image.as_ref().is_some_and(|v| v.is_dragging())
+    }
+
     pub(super) fn save_image(&mut self) {
+        if self.image.is_none() {
+            return;
+        }
+        self.show_os_cursor();
         let Some(v) = self.image.as_ref() else {
             return;
         };
@@ -461,12 +480,17 @@ impl App {
             ImgDrag::Pan { last } => {
                 let s = v.scale(canvas);
                 let (w, h) = v.doc.size();
-                // Panning only works when the image is larger than the canvas
+                // Panning only works when the image is larger than the canvas;
+                // keep the canvas covered (never drag half of it off screen).
                 if w as f64 * s > canvas.w as f64 {
-                    v.center.0 = (v.center.0 - (x - last.0) as f64 / s).clamp(0.0, w as f64);
+                    let edge = (canvas.w as f64 / (2.0 * s)).min(w as f64 / 2.0);
+                    v.center.0 = (v.center.0 - (x - last.0) as f64 / s)
+                        .clamp(edge, w as f64 - edge);
                 }
                 if h as f64 * s > canvas.h as f64 {
-                    v.center.1 = (v.center.1 - (y - last.1) as f64 / s).clamp(0.0, h as f64);
+                    let edge = (canvas.h as f64 / (2.0 * s)).min(h as f64 / 2.0);
+                    v.center.1 = (v.center.1 - (y - last.1) as f64 / s)
+                        .clamp(edge, h as f64 - edge);
                 }
                 v.drag = ImgDrag::Pan { last: (x, y) };
             }
@@ -519,8 +543,11 @@ impl App {
         };
         let before = v.to_image(canvas, mx, my);
         let factor = if delta > 0 { 1.25 } else { 0.8 };
-        let min = v.fit_scale(canvas).min(0.1);
-        let next = (v.scale(canvas) * factor).clamp(min, 16.0);
+        // Fit is the zoom-out floor; very small images (fit > 16x on 4K)
+        // still need headroom above fit so wheel-in doesn't jump down.
+        let fit = v.fit_scale(canvas);
+        let max = 16.0_f64.max(fit * 4.0);
+        let next = (v.scale(canvas) * factor).clamp(fit, max);
         v.zoom = Some(next);
         let after = v.to_image(canvas, mx, my);
         v.center.0 += before.0 - after.0;
@@ -857,8 +884,16 @@ fn blit_image(dc: HDC, v: &ImageView, canvas: IRect, s: f64, fast: bool) {
         bi.bmiHeader.biPlanes = 1;
         bi.bmiHeader.biBitCount = 32;
         bi.bmiHeader.biCompression = BI_RGB;
-        // Smooth when shrunk, crisp pixels when enlarged
-        SetStretchBltMode(dc, if s < 1.0 && !fast { HALFTONE } else { COLORONCOLOR });
+        // Smooth resampling for any non-1:1 scale (including the fit upscale
+        // small photos get on high-resolution screens); fast path for panning.
+        SetStretchBltMode(
+            dc,
+            if !fast && (s - 1.0).abs() > 0.02 {
+                HALFTONE
+            } else {
+                COLORONCOLOR
+            },
+        );
         SetBrushOrgEx(dc, 0, 0, std::ptr::null_mut());
         StretchDIBits(
             dc,

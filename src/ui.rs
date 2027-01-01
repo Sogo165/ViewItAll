@@ -163,7 +163,6 @@ enum HitId {
     CloseDock,
     ListAdd,
     ListClear,
-    ListAutoNext,
     ListRow(usize),
     ListDel(usize),
     // Bottom timeline & transport
@@ -668,10 +667,12 @@ impl App {
         }
     }
 
-    /// Target for the chrome slide animation (same rule as the old layout:
-    /// chrome is always shown while no media is loaded, e.g. in image mode).
+    /// Target for the chrome slide animation: hidden only when media (video
+    /// or photo) is loaded and the user has dismissed the chrome.
     fn chrome_anim_target(&self) -> f32 {
-        if self.chrome_visible || !self.state().is_loaded {
+        // Photos use the image viewer, not the mpv player, so `is_loaded` is
+        // false there; include the image so their chrome can hide too.
+        if self.chrome_visible || !(self.state().is_loaded || self.image.is_some()) {
             1.0
         } else {
             0.0
@@ -921,8 +922,7 @@ impl App {
             HitId::CloseDock => "Close panel",
             HitId::ListAdd => "Add files to playlist",
             HitId::ListClear => "Clear playlist",
-            HitId::ListAutoNext => "Auto-play next file",
-            HitId::PlayPause => "Play / Pause (Space)",
+                HitId::PlayPause => "Play / Pause (Space)",
             HitId::Prev => "Previous",
             HitId::Next => "Next",
             HitId::StopPlayback => "Stop",
@@ -1156,7 +1156,7 @@ impl App {
     }
 
     fn sync_timer(&self) {
-        let hide_managed = (self.fullscreen || self.autohide_in_window)
+        let hide_managed = (self.fullscreen || (self.autohide_in_window && self.state().is_loaded))
             && (self.state().is_loaded || self.image.is_some());
         let need_timer = self.toast.is_some()
             || self.trimmer.is_running()
@@ -1196,6 +1196,7 @@ impl App {
     }
 
     fn open_file_dialog(&mut self) {
+        self.show_os_cursor();
         let mut dialog = media_dialog("Open Video / Audio / Image");
         if let Some(cur) = self.current_path().as_deref().and_then(|p| p.parent()) {
             dialog = dialog.set_directory(cur);
@@ -1216,6 +1217,7 @@ impl App {
     }
 
     fn add_files_dialog(&mut self) {
+        self.show_os_cursor();
         let dialog = media_dialog("Add to Playlist");
         if let Some(files) = dialog.pick_files() {
             let was_empty = self.playlist.is_empty();
@@ -1237,6 +1239,7 @@ impl App {
     }
 
     fn open_subtitle_dialog(&mut self) {
+        self.show_os_cursor();
         let mut dialog = rfd::FileDialog::new()
             .set_title("Load Subtitle File")
             .add_filter("Subtitle", SUBTITLE_EXTENSIONS)
@@ -3475,11 +3478,10 @@ impl App {
                 x != cur && x < self.playlist.len() && is_audio_file(&self.playlist[x])
             });
             if forward {
-                // Refill the shuffled bag on the first step, when wrapping is
-                // enabled, or when the user explicitly presses Next.
-                if self.shuffle_bag.is_empty()
-                    && (!self.shuffle_primed || self.loop_video || !auto)
-                {
+                // Refill the shuffled bag whenever it runs dry: music keeps
+                // playing through the folder (auto-play next) and pressing
+                // Next never gets stuck at the end of a shuffle round.
+                if self.shuffle_bag.is_empty() {
                     self.shuffle_bag = Self::shuffle_order(&audio_indices);
                     self.shuffle_bag.retain(|&x| x != cur);
                     self.shuffle_primed = true;
@@ -3500,7 +3502,10 @@ impl App {
                 }
             }
         } else {
-            next = self.find_audio_step(cur, forward, self.loop_video);
+            // Auto-play next wraps from the last song back to the first one;
+            // the "Loop videos / wrap playlist" setting only controls manual
+            // stepping and single-file video looping.
+            next = self.find_audio_step(cur, forward, self.loop_video || auto);
         }
         if next.is_none() && auto && self.loop_video && is_audio_file(&self.playlist[cur]) {
             next = Some(cur);
@@ -5442,10 +5447,8 @@ impl App {
                 let bh = self.s(20);
                 let b_add = IRect::new(rd.x + self.s(6), by, self.s(46), bh);
                 let b_clr = IRect::new(b_add.right() + self.s(4), by, self.s(44), bh);
-                let b_auto = IRect::new(rd.right() - self.s(76), by, self.s(70), bh);
                 l.hits.push((b_add, HitId::ListAdd));
                 l.hits.push((b_clr, HitId::ListClear));
-                l.hits.push((b_auto, HitId::ListAutoNext));
 
                 let list_top = by + bh + self.s(6);
                 l.list_area = IRect::new(
@@ -5851,9 +5854,9 @@ impl App {
             self.nav_target_right = 0.0;
             need_anim = true;
         }
-        // Switching between video and image mode changes the chrome target
-        // (image mode keeps the chrome visible); make sure the slide animation
-        // is running whenever layout and animation state disagree.
+        // Switching between video and image mode can change the chrome
+        // target; make sure the slide animation is running whenever layout
+        // and animation state disagree.
         if (self.chrome_anim - self.chrome_anim_target()).abs() > 0.0005 {
             need_anim = true;
         }
@@ -6452,23 +6455,6 @@ impl App {
                         AE_RED,
                     );
                 }
-                if let Some(r) = l.rect_of(HitId::ListAutoNext) {
-                    draw_cs6_button(
-                        hdc,
-                        r,
-                        if self.auto_advance {
-                            "[x] Next"
-                        } else {
-                            "[ ] Next"
-                        },
-                        self.fonts.ui_small,
-                        self.auto_advance,
-                        self.hover_id == HitId::ListAutoNext,
-                        true,
-                        accent(),
-                    );
-                }
-
                 let area = l.list_area;
                 fill_round_rect_alpha(hdc, area, self.s(10), rgb(0, 0, 0), 0.22);
                 stroke_round_rect(hdc, area, self.s(10), rgb(54, 54, 60), 1);
@@ -7617,6 +7603,7 @@ impl App {
     }
 
     fn open_settings_dialog(&mut self) {
+        self.show_os_cursor();
         show_settings_modal(self.hwnd, self.hinstance);
         self.apply_prefs_from_settings();
     }
@@ -7649,6 +7636,7 @@ impl App {
             self.loop_video = prefs.loop_video;
         }
         self.shuffle = prefs.shuffle;
+        self.auto_advance = prefs.autoplay_next;
         self.sync_loop();
         self.library_tiles = prefs.library_tiles;
         self.chrome_visible = true;
@@ -8134,10 +8122,6 @@ impl App {
                 self.update_video_hwnd_bounds();
                 self.invalidate_all();
             }
-            HitId::ListAutoNext => {
-                self.auto_advance = !self.auto_advance;
-                self.invalidate_rect(self.layout.right_dock);
-            }
             HitId::ListRow(idx) => {
                 if let Some(p) = self.playlist.get(idx).cloned() {
                     self.playlist_index = Some(idx);
@@ -8380,13 +8364,10 @@ impl App {
         // window/children move or repaint under a stationary pointer. Only real
         // pointer motion may wake the hidden cursor, otherwise hiding the
         // controls in fullscreen would instantly show the cursor again.
-        let real_motion = x != self.mouse_pos.0 || y != self.mouse_pos.1;
-        let moved = (x - self.mouse_pos.0).abs() > 1 || (y - self.mouse_pos.1).abs() > 1;
+        let moved = x != self.mouse_pos.0 || y != self.mouse_pos.1;
         self.mouse_pos = (x, y);
-        if real_motion {
-            self.show_os_cursor();
-        }
         if moved {
+            self.show_os_cursor();
             self.last_interaction = Instant::now();
             if !self.chrome_visible {
                 self.chrome_visible = true;
@@ -9273,8 +9254,13 @@ impl App {
             }
         }
 
-        let allow_hide = (self.fullscreen || self.autohide_in_window)
+        // Fullscreen hides the chrome for photos and videos alike; in a window
+        // only actual playback auto-hides (photos keep their editing toolbar).
+        let allow_hide = (self.fullscreen || (self.autohide_in_window && self.state().is_loaded))
             && (self.state().is_loaded || self.image.is_some())
+            && !self.library_view
+            && !self.is_cropping()
+            && !self.is_dragging_image()
             && self.drag_mode == DragMode::None;
         let idle_enough = self.osd_until.is_none()
             && self.last_interaction.elapsed().as_secs_f32() > 1.8;
@@ -9646,32 +9632,241 @@ fn url_encode_component(s: &str) -> String {
     out
 }
 
-fn fetch_online_cover(artist: &str, album: &str, title: &str) -> Option<Vec<u8>> {
-    let artist = artist.trim();
-    let album = album.trim();
-    let title = title.trim();
-    // Only search with real embedded tags; never leak local file/folder names.
-    let mut terms: Vec<String> = Vec::new();
-    if !artist.is_empty() && !album.is_empty() {
-        terms.push(format!("{} {}", artist, album));
+/// Lowercase, strip diacritics and punctuation so loose music matching works
+/// even when tags and the online catalogue differ in case or accents.
+fn cover_normalize(s: &str) -> String {
+    let mut out = String::new();
+    let mut pending_space = false;
+    for ch in s.to_lowercase().chars() {
+        let base = match ch {
+            'á' | 'à' | 'â' | 'ä' | 'ã' | 'å' | 'ą' => 'a',
+            'č' | 'ç' | 'ć' => 'c',
+            'ď' | 'đ' => 'd',
+            'é' | 'è' | 'ê' | 'ë' | 'ě' | 'ę' => 'e',
+            'í' | 'ì' | 'î' | 'ï' | 'ı' => 'i',
+            'ň' | 'ñ' | 'ń' => 'n',
+            'ó' | 'ò' | 'ô' | 'ö' | 'õ' | 'ø' | 'ő' => 'o',
+            'ř' => 'r',
+            'š' | 'ś' | 'ş' => 's',
+            'ť' | 'ţ' => 't',
+            'ú' | 'ù' | 'û' | 'ü' | 'ů' | 'ű' | 'ų' => 'u',
+            'ý' | 'ÿ' => 'y',
+            'ž' | 'ź' | 'ż' => 'z',
+            _ => ch,
+        };
+        if base.is_alphanumeric() {
+            if pending_space && !out.is_empty() {
+                out.push(' ');
+            }
+            out.push(base);
+            pending_space = false;
+        } else {
+            pending_space = true;
+        }
     }
-    if !artist.is_empty() && !title.is_empty() {
-        terms.push(format!("{} {}", artist, title));
+    out
+}
+
+fn cover_is_junk_tag(s: &str) -> bool {
+    let n = cover_normalize(s);
+    matches!(
+        n.as_str(),
+        ""
+            | "unknown"
+            | "unknown album"
+            | "unknown artist"
+            | "unknown title"
+            | "untitled"
+            | "neznamy"
+            | "nezname"
+            | "nezname album"
+            | "neznamy interpret"
+            | "none"
+            | "null"
+    )
+}
+
+/// Fallback for untagged files: "01 Artist - Title" -> (artist, title).
+fn cover_guess_from_filename(stem: &str) -> (String, String) {
+    let mut s = stem.trim();
+    let digits = s.chars().take_while(|c| c.is_ascii_digit()).count();
+    if digits > 0 {
+        let rest = s[digits..].trim_start_matches(|c: char| {
+            c == ' '
+                || c == '.'
+                || c == '-'
+                || c == '_'
+                || c == ')'
+                || c == ']'
+                || c == '\u{2013}'
+                || c == '\u{2014}'
+                || c == '\u{2212}'
+        });
+        if rest.chars().count() >= 2 {
+            s = rest.trim();
+        }
     }
-    if !title.is_empty() {
-        terms.push(title.to_string());
+    for sep in [" - ", " – ", " — ", " − ", " _ "] {
+        if let Some((a, b)) = s.split_once(sep) {
+            let a = a.trim();
+            let b = b.trim();
+            if !a.is_empty() && !b.is_empty() {
+                return (a.to_string(), b.to_string());
+            }
+        }
     }
+    (String::new(), s.to_string())
+}
+
+struct CoverQuery {
+    artist: String,
+    album: String,
+    title: String,
+    n_artist: String,
+    n_album: String,
+    n_title: String,
+}
+
+impl CoverQuery {
+    fn build(artist: &str, album: &str, title: &str, file_stem: &str) -> Option<Self> {
+        let mut artist = if cover_is_junk_tag(artist) {
+            String::new()
+        } else {
+            artist.trim().to_string()
+        };
+        let album = if cover_is_junk_tag(album) {
+            String::new()
+        } else {
+            album.trim().to_string()
+        };
+        let mut title = if cover_is_junk_tag(title) {
+            String::new()
+        } else {
+            title.trim().to_string()
+        };
+        let (guess_artist, guess_title) = cover_guess_from_filename(file_stem);
+        let has_pair = !guess_artist.is_empty() && !guess_title.is_empty();
+        if artist.is_empty() && !cover_is_junk_tag(&guess_artist) {
+            artist = guess_artist;
+        }
+        if title.is_empty() && !cover_is_junk_tag(&guess_title) {
+            // A bare one-word filename ("voice memo") is too ambiguous to
+            // search; accept it only as part of an "Artist - Title" pair or
+            // when it has at least two words.
+            let words = guess_title.split_whitespace().count();
+            if has_pair || !artist.is_empty() || words >= 2 {
+                title = guess_title;
+            }
+        }
+        if artist.is_empty() && album.is_empty() && title.is_empty() {
+            return None;
+        }
+        Some(Self {
+            n_artist: cover_normalize(&artist),
+            n_album: cover_normalize(&album),
+            n_title: cover_normalize(&title),
+            artist,
+            album,
+            title,
+        })
+    }
+
+    fn search_terms(&self) -> Vec<String> {
+        let mut terms: Vec<String> = Vec::new();
+        let mut push = |t: String| {
+            let t = t.trim().to_string();
+            if !t.is_empty() && !terms.iter().any(|x| x.eq_ignore_ascii_case(&t)) {
+                terms.push(t);
+            }
+        };
+        if !self.artist.is_empty() && !self.album.is_empty() {
+            push(format!("{} {}", self.artist, self.album));
+        }
+        if !self.artist.is_empty() && !self.title.is_empty() {
+            push(format!("{} {}", self.artist, self.title));
+        }
+        if !self.album.is_empty() && self.artist.is_empty() {
+            push(self.album.clone());
+        }
+        if !self.title.is_empty() {
+            push(self.title.clone());
+        }
+        terms.truncate(4);
+        terms
+    }
+
+    fn matches(&self, r_artist: &str, r_album: &str, r_title: &str) -> bool {
+        let field_match = |want: &str, got_raw: &str| -> bool {
+            if want.is_empty() {
+                return false;
+            }
+            let got = cover_normalize(got_raw);
+            if got.is_empty() {
+                return false;
+            }
+            got == want
+                || (want.len() >= 3 && got.contains(want))
+                || (got.len() >= 3 && want.contains(&got))
+        };
+        let a = field_match(&self.n_artist, r_artist);
+        let al = field_match(&self.n_album, r_album);
+        let t = field_match(&self.n_title, r_title);
+        let has_a = !self.n_artist.is_empty();
+        let has_al = !self.n_album.is_empty();
+        let has_t = !self.n_title.is_empty();
+        if has_a && has_t {
+            // Require the artist plus either the song or the album, so a wrong
+            // album tag (compilation, "Unknown album") doesn't block a match.
+            a && (t || al)
+        } else if has_a && has_al {
+            a && al
+        } else if has_a {
+            a
+        } else if has_t && has_al {
+            t && al
+        } else if has_t {
+            t
+        } else if has_al {
+            al
+        } else {
+            false
+        }
+    }
+}
+
+fn download_cover_bytes(agent: &ureq::Agent, ua: &str, url: &str) -> Option<Vec<u8>> {
+    let resp = agent.get(url).header("User-Agent", ua).call().ok()?;
+    use std::io::Read;
+    let reader = resp.into_body().into_reader();
+    let mut bytes = Vec::new();
+    if reader.take(16 * 1024 * 1024).read_to_end(&mut bytes).is_ok() && bytes.len() > 256 {
+        Some(bytes)
+    } else {
+        None
+    }
+}
+
+fn fetch_online_cover(
+    artist: &str,
+    album: &str,
+    title: &str,
+    file_stem: &str,
+    stale: &dyn Fn() -> bool,
+) -> Option<Vec<u8>> {
+    let q = CoverQuery::build(artist, album, title, file_stem)?;
+    let terms = q.search_terms();
     if terms.is_empty() {
         return None;
     }
     let agent = cover_http_agent();
     let ua = format!("ViewItAll/{}", crate::updater::CURRENT_VERSION);
-    let album_low = album.to_lowercase();
-    let artist_low = artist.to_lowercase();
-    for term in terms.into_iter().take(3) {
+    for term in &terms {
+        if stale() {
+            return None;
+        }
         let url = format!(
-            "https://itunes.apple.com/search?term={}&media=music&entity=song&limit=5",
-            url_encode_component(&term)
+            "https://itunes.apple.com/search?term={}&media=music&entity=song&limit=8",
+            url_encode_component(term)
         );
         let Ok(mut resp) = agent
             .get(&url)
@@ -9690,61 +9885,84 @@ fn fetch_online_cover(artist: &str, album: &str, title: &str) -> Option<Vec<u8>>
         let Some(results) = json.get("results").and_then(|v| v.as_array()) else {
             continue;
         };
-        let mut artwork: Option<String> = None;
-        let has_tags = !artist_low.is_empty() || !album_low.is_empty() || !title.is_empty();
         for r in results {
-            let Some(url) = r.get("artworkUrl100").and_then(|v| v.as_str()) else {
-                continue;
-            };
-            if url.is_empty() {
-                continue;
-            }
             let coll = r
                 .get("collectionName")
                 .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_lowercase();
+                .unwrap_or("");
             let art_name = r
                 .get("artistName")
                 .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_lowercase();
-            let text_match = |want: &str, got: &str| {
-                !want.is_empty()
-                    && !got.is_empty()
-                    && (got == want || got.contains(want) || want.contains(got))
+                .unwrap_or("");
+            let track = r.get("trackName").and_then(|v| v.as_str()).unwrap_or("");
+            if !q.matches(art_name, coll, track) {
+                continue;
+            }
+            let Some(art) = r.get("artworkUrl100").and_then(|v| v.as_str()) else {
+                continue;
             };
-            if !album_low.is_empty() {
-                // Require the album to match; an artist-only hit would show
-                // the wrong record's artwork and poison the cache.
-                if text_match(&album_low, &coll) {
-                    artwork = Some(url.to_string());
-                    break;
-                }
-            } else if !artist_low.is_empty() {
-                if text_match(&artist_low, &art_name) {
-                    artwork = Some(url.to_string());
-                    break;
-                }
-            } else if has_tags {
-                artwork = Some(url.to_string());
-                break;
+            if art.is_empty() {
+                continue;
+            }
+            let hi = art
+                .replace("100x100bb", "600x600bb")
+                .replace("100x100-75", "600x600-75");
+            if let Some(bytes) = download_cover_bytes(&agent, &ua, &hi) {
+                return Some(bytes);
             }
         }
-        let Some(art) = artwork else {
+    }
+    // Fallback catalogue when iTunes has no match (regional / indie releases).
+    for term in &terms {
+        if stale() {
+            return None;
+        }
+        let url = format!(
+            "https://api.deezer.com/search?q={}&limit=8",
+            url_encode_component(term)
+        );
+        let Ok(mut resp) = agent
+            .get(&url)
+            .header("User-Agent", &ua)
+            .header("Accept", "application/json")
+            .call()
+        else {
             continue;
         };
-        let hi = art
-            .replace("100x100bb", "600x600bb")
-            .replace("100x100-75", "600x600-75");
-        let Ok(resp) = agent.get(&hi).header("User-Agent", &ua).call() else {
+        let Ok(text) = resp.body_mut().read_to_string() else {
             continue;
         };
-        let reader = resp.into_body().into_reader();
-        use std::io::Read;
-        let mut bytes = Vec::new();
-        if reader.take(16 * 1024 * 1024).read_to_end(&mut bytes).is_ok() && bytes.len() > 256 {
-            return Some(bytes);
+        let Ok(json) = serde_json::from_str::<serde_json::Value>(&text) else {
+            continue;
+        };
+        let Some(results) = json.get("data").and_then(|v| v.as_array()) else {
+            continue;
+        };
+        for r in results {
+            let track = r.get("title").and_then(|v| v.as_str()).unwrap_or("");
+            let art_name = r
+                .get("artist")
+                .and_then(|v| v.get("name"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let album_obj = r.get("album");
+            let coll = album_obj
+                .and_then(|v| v.get("title"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if !q.matches(art_name, coll, track) {
+                continue;
+            }
+            let art = album_obj
+                .and_then(|v| v.get("cover_xl").or_else(|| v.get("cover_big")))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if art.is_empty() {
+                continue;
+            }
+            if let Some(bytes) = download_cover_bytes(&agent, &ua, art) {
+                return Some(bytes);
+            }
         }
     }
     None
@@ -9786,17 +10004,25 @@ fn spawn_cover_worker(
         }
         if result.is_none() && !stale() {
             let dl_cache = cache_dir.as_ref().map(|d| {
-                let key = if !album.trim().is_empty() && !artist.trim().is_empty() {
+                let key_src = if !artist.trim().is_empty() && !album.trim().is_empty() {
                     format!(
-                        "dl_{:016x}.img",
-                        hash_text(&format!(
-                            "{}|{}",
-                            artist.trim().to_lowercase(),
-                            album.trim().to_lowercase()
-                        ))
+                        "{}|{}",
+                        artist.trim().to_lowercase(),
+                        album.trim().to_lowercase()
+                    )
+                } else if !artist.trim().is_empty() && !title.trim().is_empty() {
+                    format!(
+                        "{}|{}",
+                        artist.trim().to_lowercase(),
+                        title.trim().to_lowercase()
                     )
                 } else {
+                    String::new()
+                };
+                let key = if key_src.is_empty() {
                     format!("dl_{:016x}.img", hash_file_path(&path))
+                } else {
+                    format!("dl_{:016x}.img", hash_text(&key_src))
                 };
                 d.join(key)
             });
@@ -9806,7 +10032,14 @@ fn spawn_cover_worker(
                 }
             }
             if result.is_none() && !stale() {
-                if let Some(bytes) = fetch_online_cover(&artist, &album, &title) {
+                let file_stem = path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("")
+                    .to_string();
+                if let Some(bytes) =
+                    fetch_online_cover(&artist, &album, &title, &file_stem, &stale)
+                {
                     if !stale() {
                         if let Some(f) = &dl_cache {
                             write_cache_file(f, &bytes);
@@ -10480,7 +10713,7 @@ pub fn run(initial_file: Option<PathBuf>) {
             image: None,
             playlist: Vec::new(),
             playlist_index: None,
-            auto_advance: true,
+            auto_advance: startup_prefs.autoplay_next,
             eof_handled: false,
             list_scroll: 0,
             preview_tx,
@@ -11869,6 +12102,7 @@ const SET_SLIDER: u8 = 20;
 const SET_TGL_BACKDROP: u8 = 30;
 const SET_TGL_LOOP: u8 = 31;
 const SET_TGL_SHUFFLE: u8 = 38;
+const SET_TGL_AUTOPLAY: u8 = 39;
 const SET_TGL_AUTOHIDE: u8 = 32;
 const SET_TGL_TRIMLOOP: u8 = 33;
 const SET_TGL_TOPMOST: u8 = 34;
@@ -11902,6 +12136,8 @@ struct SettingsLayout {
     tgl_loop: IRect,
     lbl_shuffle: IRect,
     tgl_shuffle: IRect,
+    lbl_autoplay: IRect,
+    tgl_autoplay: IRect,
     lbl_autohide: IRect,
     tgl_autohide: IRect,
     lbl_trimloop: IRect,
@@ -11987,6 +12223,10 @@ fn settings_layout(dpi: u32) -> SettingsLayout {
     let tgl_shuffle = IRect::new(right - sw_w, y + (row_h - sw_h) / 2, sw_w, sw_h);
     y += row_h;
 
+    let lbl_autoplay = IRect::new(pad, y, sc(320), row_h);
+    let tgl_autoplay = IRect::new(right - sw_w, y + (row_h - sw_h) / 2, sw_w, sw_h);
+    y += row_h;
+
     let lbl_autohide = IRect::new(pad, y, sc(340), row_h);
     let tgl_autohide = IRect::new(right - sw_w, y + (row_h - sw_h) / 2, sw_w, sw_h);
     y += row_h;
@@ -12044,6 +12284,8 @@ fn settings_layout(dpi: u32) -> SettingsLayout {
         tgl_loop,
         lbl_shuffle,
         tgl_shuffle,
+        lbl_autoplay,
+        tgl_autoplay,
         lbl_autohide,
         tgl_autohide,
         lbl_trimloop,
@@ -12100,6 +12342,7 @@ fn settings_hit(st: &SettingsDlgState, x: i32, y: i32) -> u8 {
         (l.tgl_glow, SET_TGL_BACKDROP),
         (l.tgl_loop, SET_TGL_LOOP),
         (l.tgl_shuffle, SET_TGL_SHUFFLE),
+        (l.tgl_autoplay, SET_TGL_AUTOPLAY),
         (l.tgl_autohide, SET_TGL_AUTOHIDE),
         (l.tgl_trimloop, SET_TGL_TRIMLOOP),
         (l.tgl_topmost, SET_TGL_TOPMOST),
@@ -12160,6 +12403,10 @@ fn settings_click(st: &mut SettingsDlgState, id: u8, x: i32) {
         }
         SET_TGL_SHUFFLE => {
             st.prefs.shuffle = !st.prefs.shuffle;
+            settings_commit(st);
+        }
+        SET_TGL_AUTOPLAY => {
+            st.prefs.autoplay_next = !st.prefs.autoplay_next;
             settings_commit(st);
         }
         SET_TGL_AUTOHIDE => {
@@ -12650,6 +12897,15 @@ unsafe extern "system" fn settings_dlg_proc(
 
             row_label(l.lbl_shuffle, "Shuffle music");
             draw_toggle(hdc, l.tgl_shuffle, st.prefs.shuffle, st.hover == SET_TGL_SHUFFLE, true);
+
+            row_label(l.lbl_autoplay, "Auto-play next song");
+            draw_toggle(
+                hdc,
+                l.tgl_autoplay,
+                st.prefs.autoplay_next,
+                st.hover == SET_TGL_AUTOPLAY,
+                true,
+            );
 
             row_label(l.lbl_autohide, "Auto-hide controls during playback");
             draw_toggle(
@@ -13229,5 +13485,47 @@ mod library_export_tests {
         let m3u8 = std::fs::read_to_string(dest.join("My_ Trip.m3u8")).unwrap();
         assert_eq!(m3u8, "#EXTM3U\none.png\none (2).png\ntwo.mp4\n");
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn cover_filename_guesses_artist_and_title() {
+        assert_eq!(
+            cover_guess_from_filename("01 Daft Punk - One More Time"),
+            ("Daft Punk".to_string(), "One More Time".to_string())
+        );
+        assert_eq!(
+            cover_guess_from_filename("03 \u{2013} Karel Gott \u{2013} Trezor"),
+            ("Karel Gott".to_string(), "Trezor".to_string())
+        );
+        assert_eq!(
+            cover_guess_from_filename("One More Time"),
+            (String::new(), "One More Time".to_string())
+        );
+    }
+
+    #[test]
+    fn cover_matching_ignores_bad_album_and_diacritics() {
+        let q = CoverQuery::build("Daft Punk", "Unknown Album", "One More Time", "").unwrap();
+        assert!(q.matches("Daft Punk", "Discovery", "One More Time (Remastered)"));
+        assert!(!q.matches("Someone Else", "Discovery", "One More Time"));
+
+        let q = CoverQuery::build("Daft Punk", "Greatest Hits", "One More Time", "").unwrap();
+        assert!(q.matches("Daft Punk", "Discovery", "One More Time"));
+        assert!(!q.matches("Daft Punk", "Some Other Album", "Different Song"));
+
+        let q = CoverQuery::build("Čechomor", "", "Proměny", "").unwrap();
+        assert!(q.matches("Cechomor", "Promeny", "Promeny"));
+    }
+
+    #[test]
+    fn cover_lookup_uses_filename_only_when_recognizable() {
+        let q = CoverQuery::build("", "", "", "Daft Punk - One More Time").unwrap();
+        assert!(q.matches("Daft Punk", "Discovery", "One More Time"));
+        assert_eq!(q.search_terms()[0], "Daft Punk One More Time");
+
+        let q = CoverQuery::build("", "", "", "One More Time").unwrap();
+        assert!(q.matches("Daft Punk", "Discovery", "One More Time"));
+        assert!(CoverQuery::build("", "", "", "voice").is_none());
+        assert!(CoverQuery::build("", "", "", "03 Untagged").is_none());
     }
 }

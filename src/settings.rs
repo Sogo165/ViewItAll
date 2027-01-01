@@ -135,6 +135,8 @@ pub struct Prefs {
     pub loop_video: bool,
     /// Play music tracks in random order (Shuffle).
     pub shuffle: bool,
+    /// Play the next song when a music track ends (auto-play next).
+    pub autoplay_next: bool,
     /// Slide the top bar / dock away while a video plays in windowed mode.
     pub autohide_controls: bool,
     /// Loop the Trim In-Out range while the Trim panel is open.
@@ -156,6 +158,7 @@ impl Default for Prefs {
             backdrop_glow: true,
             loop_video: false,
             shuffle: false,
+            autoplay_next: true,
             autohide_controls: false,
             trim_loop_preview: false,
             always_on_top: false,
@@ -182,6 +185,7 @@ impl Prefs {
             backdrop_glow: get_bool("backdrop_glow", d.backdrop_glow),
             loop_video: get_bool("loop", d.loop_video),
             shuffle: get_bool("shuffle", d.shuffle),
+            autoplay_next: get_bool("autoplay_next", d.autoplay_next),
             autohide_controls: get_bool("autohide", d.autohide_controls),
             trim_loop_preview: get_bool("trim_loop", d.trim_loop_preview),
             always_on_top: get_bool("always_on_top", d.always_on_top),
@@ -203,6 +207,7 @@ impl Prefs {
         set_bool("backdrop_glow", self.backdrop_glow);
         set_bool("loop", self.loop_video);
         set_bool("shuffle", self.shuffle);
+        set_bool("autoplay_next", self.autoplay_next);
         set_bool("autohide", self.autohide_controls);
         set_bool("trim_loop", self.trim_loop_preview);
         set_bool("always_on_top", self.always_on_top);
